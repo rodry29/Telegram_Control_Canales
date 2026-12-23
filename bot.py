@@ -644,6 +644,9 @@ async def send_payment_info(bot, user_id: int, group_id: int, triggered_by: str 
             parse_mode="Markdown"
         )
         return True
+    except Exception as e:
+        logger.warning(f"No se pudo enviar info de pago a {user_id}: {e}")
+        return False
         
 def extract_user_from_reply(text: str) -> tuple:
     """Extrae user_id, group_id, username y first_name de un mensaje del bot de forma uniforme."""
