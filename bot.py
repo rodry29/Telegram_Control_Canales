@@ -170,25 +170,51 @@ async def update_group_settings(group_id: int, changes: dict) -> bool:
 def get_group_by_id(group_id: int) -> Optional[dict]:
     return GROUPS.get(group_id)
 
-def find_group_by_admin_and_type(admin_id: int, group_type: str) -> Optional[dict]:
-    for g in GROUPS.values():
-        if g.get("type", "VIP") == group_type and g["admin_id"] == admin_id:
-            return g
-    return None
+def find_group_by_admin_and_type(admin_id: int, group_type: str, exclude_group_id: int = None) -> Optional[dict]:
+    candidates = [
+        g for g in GROUPS.values()
+        if g.get("type", "VIP") == group_type
+        and g.get("admin_id") == admin_id
+        and g.get("group_id") != exclude_group_id
+    ]
+    if not candidates:
+        return None
+    return min(candidates, key=lambda g: g["group_id"])
 
 def find_linked_or_admin_group(start_group: dict, target_type: str) -> Optional[dict]:
-    link_key = {
+    direct_key = {
         "VIP":       "linked_vip_group_id",
         "FREE":      "linked_free_group_id",
         "COMUNIDAD": "linked_comunidad_group_id",
     }.get(target_type)
-    if link_key:
-        linked_id = start_group.get("settings", {}).get(link_key)
+    start_id = start_group.get("group_id")
+    start_type = start_group.get("type", "VIP")
+
+    # 1. Vínculo directo guardado en este grupo
+    if direct_key:
+        linked_id = start_group.get("settings", {}).get(direct_key)
         if linked_id:
-            g = get_group_by_id(linked_id) 
-            if g and g.get("type", "VIP") == target_type:
+            g = get_group_by_id(linked_id)
+            if g and g.get("type", "VIP") == target_type and g.get("group_id") != start_id:
                 return g
-    return find_group_by_admin_and_type(start_group["admin_id"], target_type)
+
+    # 2. Vínculo inverso: el grupo destino nos tiene vinculados
+    inverse_key = {
+        "VIP":       "linked_free_group_id",
+        "FREE":      "linked_vip_group_id",
+        "COMUNIDAD": "linked_vip_group_id",
+    }.get(target_type)
+    if inverse_key:
+        for g in GROUPS.values():
+            if g.get("type", "VIP") != target_type or g.get("group_id") == start_id:
+                continue
+            if g.get("settings", {}).get(inverse_key) == start_id:
+                return g
+
+    # 3. Fallback por admin, excluyendo el propio grupo de origen
+    return find_group_by_admin_and_type(
+        start_group["admin_id"], target_type, exclude_group_id=start_id
+    )
 
 def get_all_groups_snapshot() -> List[Dict[str, Any]]:
     return list(GROUPS.values())
@@ -197,10 +223,10 @@ def get_groups_by_admin(admin_id: int, group_type: str = None) -> list:
     if admin_id == SUPER_ADMIN_ID or admin_id in EXTRA_ADMINS:
         groups = list(GROUPS.values())
     else:
-        groups = [g for g in GROUPS.values() if g["admin_id"] == admin_id]
+        groups = [g for g in GROUPS.values() if g.get("admin_id") == admin_id]
     if group_type:
         groups = [g for g in groups if g.get("type", "VIP") == group_type]
-    return groups
+    return sorted(groups, key=lambda g: g["group_id"])
 
 def can_manage_group(user_id: int, group_id: int) -> bool:
     if user_id == SUPER_ADMIN_ID or user_id in EXTRA_ADMINS:
@@ -447,10 +473,10 @@ async def get_payment_keyboard(group_id: int, user_id: int, spin_data: Optional[
     contact_url = None
     if payment_contact.isdigit():
         contact_url = f"tg://user?id={payment_contact}"
+    elif payment_contact.startswith("@") and len(payment_contact) > 1:
+        contact_url = f"https://t.me/{payment_contact[1:]}"
     elif admin_id:
         contact_url = f"tg://user?id={admin_id}"
-    elif payment_contact.startswith("@"):
-        contact_url = f"https://t.me/{payment_contact[1:]}"
 
     keyboard = []
     
@@ -571,7 +597,6 @@ async def send_payment_info(bot, user_id: int, group_id: int, triggered_by: str 
     last_sent = _PAYMENT_COOLDOWN.get(cooldown_key)
     if last_sent and (now - last_sent).total_seconds() < 300:
         return True
-    _fire_and_forget(db.log_payment_lead(user_id, group_id), "payment_lead")
 
     try:
         spin_data = await db.get_spin_data(user_id, group_id)
@@ -600,27 +625,25 @@ async def send_payment_info(bot, user_id: int, group_id: int, triggered_by: str 
             asyncio.create_task(_delete_bank_msg())
 
         _PAYMENT_COOLDOWN[cooldown_key] = now
-        
+        _fire_and_forget(db.log_payment_lead(user_id, group_id), "payment_lead")
+
         chat_link = f"tg://user?id={user_id}"
         group_name = group.get("group_name", "VIP")
-        
+
         discount_warning = f"\n🎁 *¡TIENE DESCUENTO ACTIVO DEL {int(discounted_pct)}%!* ¡Cierra la venta ya!" if discounted_pct > 0 else ""
-        
+
         await _safe_send(
-            group["admin_id"], 
+            group["admin_id"],
             f"💳 *Nuevo lead de pago*\n\n"
             f"👤 Usuario: [Usuario {user_id}]({chat_link})\n"
             f"🆔 ID: `{user_id}`\n"
             f"📌 Grupo: {group_name}\n"
             f"🔔 Acción: *{triggered_by}*"
             f"{discount_warning}\n\n"
-            f"_Esperando comprobante._", 
+            f"_Esperando comprobante._",
             parse_mode="Markdown"
         )
         return True
-    except Exception as e:
-        logger.warning(f"No se pudo enviar info de pago a {user_id}: {e}")
-        return False
         
 def extract_user_from_reply(text: str) -> tuple:
     """Extrae user_id, group_id, username y first_name de un mensaje del bot de forma uniforme."""
@@ -1025,7 +1048,8 @@ class Database:
                 
                 # 1. PRIMERO: Ejecutar migraciones (ALTER TABLE) para asegurar que las columnas existan
                 await cur.execute("""
-                    DO $$                     BEGIN
+                    DO $$                     
+                    BEGIN
                         IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='payments' AND column_name='amount' AND data_type='integer')
                             THEN ALTER TABLE payments ALTER COLUMN amount TYPE NUMERIC(10,2); END IF;
                         IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='payments' AND column_name='duration_minutes')
@@ -1109,9 +1133,6 @@ class Database:
                     WHERE (trial_used = FALSE OR trial_used IS NULL)
                       AND EXISTS (SELECT 1 FROM payments p WHERE p.user_id = users.user_id AND p.group_id = users.group_id AND p.plan = 'trial')
                 """)
-
-                await cur.execute("CREATE INDEX IF NOT EXISTS idx_crypto_invoices_pending ON crypto_invoices(status, total_to_pay) WHERE status = 'pending'")
-                await cur.execute("CREATE INDEX IF NOT EXISTS idx_crypto_invoices_amount_pending ON crypto_invoices(amount_base, status) WHERE status = 'pending'")
 
         await self._run(_init)
         logger.info("✅ Base de datos inicializada")
@@ -1450,17 +1471,32 @@ class Database:
                 return await cur.fetchall()
         return await self._run(_get)
 
+    _VALID_FIELD_ALIASES = {
+        "settings": "settings",
+        "admin": "admin_id",
+        "type": "group_type",
+    }
+
     async def update_group_fields(self, group_id: int, changes: dict):
         if not changes:
             return
+        allowed = {}
+        for key, value in changes.items():
+            alias = self._VALID_FIELD_ALIASES.get(key)
+            if alias is None:
+                logger.warning(f"update_group_fields: clave desconocida '{key}' ignorada (grupo {group_id})")
+                continue
+            allowed[alias] = value
+        if not allowed:
+            return
         async def _upd(conn):
             async with conn.cursor() as cur:
-                if 'settings' in changes:
-                    await cur.execute("UPDATE groups SET settings=%s WHERE group_id=%s", (json.dumps(changes['settings']), group_id))
-                if 'admin' in changes:
-                    await cur.execute("UPDATE groups SET admin_id=%s WHERE group_id=%s", (changes['admin'], group_id))
-                if 'type' in changes:
-                    await cur.execute("UPDATE groups SET group_type=%s WHERE group_id=%s", (changes['type'], group_id))
+                if 'settings' in allowed:
+                    await cur.execute("UPDATE groups SET settings=%s WHERE group_id=%s", (json.dumps(allowed['settings']), group_id))
+                if 'admin_id' in allowed:
+                    await cur.execute("UPDATE groups SET admin_id=%s WHERE group_id=%s", (allowed['admin_id'], group_id))
+                if 'group_type' in allowed:
+                    await cur.execute("UPDATE groups SET group_type=%s WHERE group_id=%s", (allowed['group_type'], group_id))
         await self._run(_upd)
 
     async def delete_group_from_db(self, group_id: int):
@@ -2105,35 +2141,50 @@ def _clear_input_states(context: ContextTypes.DEFAULT_TYPE):
 # ==================== FLUJO DE CANALES ====================
 def get_channels() -> List[Dict[str, Any]]:
     channels = []
-    for vip in get_all_groups_snapshot():
+    for vip in sorted(get_all_groups_snapshot(), key=lambda g: g["group_id"]):
         if vip.get("type", "VIP") != "VIP":
             continue
-            
-        # Buscar grupo Free
+        vip_id = vip["group_id"]
+
+        # Buscar grupo Free: directo, inverso, o por admin (determinista)
         free_group = None
         free_id = vip.get("settings", {}).get("linked_free_group_id")
         if free_id:
-            free_group = get_group_by_id(free_id)
-            
+            fg = get_group_by_id(free_id)
+            if fg and fg.get("type") == "FREE":
+                free_group = fg
         if not free_group:
-            for g in get_all_groups_snapshot():
-                if g.get("type") == "FREE" and g["admin_id"] == vip["admin_id"]:
+            # Inverso: un FREE que tenga vinculado este VIP
+            for g in sorted(GROUPS.values(), key=lambda x: x["group_id"]):
+                if g.get("type") == "FREE" and g.get("settings", {}).get("linked_vip_group_id") == vip_id:
                     free_group = g
                     break
-            
+        if not free_group:
+            for g in sorted(GROUPS.values(), key=lambda x: x["group_id"]):
+                if g.get("type") == "FREE" and g.get("admin_id") == vip.get("admin_id"):
+                    free_group = g
+                    break
+
         # Buscar grupo Comunidad vinculado
         comunidad_group = None
         com_id = vip.get("settings", {}).get("linked_comunidad_group_id")
         if com_id:
-            comunidad_group = get_group_by_id(com_id)
-            
+            cg = get_group_by_id(com_id)
+            if cg and cg.get("type") == "COMUNIDAD":
+                comunidad_group = cg
+        if not comunidad_group:
+            for g in sorted(GROUPS.values(), key=lambda x: x["group_id"]):
+                if g.get("type") == "COMUNIDAD" and g.get("settings", {}).get("linked_vip_group_id") == vip_id:
+                    comunidad_group = g
+                    break
+
         channel_name = vip.get("settings", {}).get("channel_name", vip["group_name"])
-        
+
         channels.append({
             "channel_name": channel_name,
             "vip": vip,
             "free": free_group,
-            "comunidad": comunidad_group  # <- AQUI se agrega la key faltante
+            "comunidad": comunidad_group
         })
     return channels
 
@@ -2212,6 +2263,8 @@ async def show_channel_selector(send_func, user_id: int):
         if vip_group:
             channels = [ch for ch in channels
                         if ch['vip']['group_id'] == vip_group['group_id']]
+        # Orden estable del listado de canales
+        channels.sort(key=lambda ch: ch['vip']['group_id'])
     # ──────────────────────────────────────────────────────
 
     global_msg = await db.get_global_message('channel_select_message') or DEFAULT_CHANNEL_SELECT_MESSAGE
@@ -2543,7 +2596,12 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         for group in user_groups:
             emoji = "👑" if group.get("type", "VIP") == "VIP" else "📋"
             keyboard.append([InlineKeyboardButton(f"{emoji} {group['group_name']}", callback_data=f"select_group_{group['group_id']}")])
-        await send("📋 *Selecciona el grupo que quieres gestionar*", reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
+        await send(
+            "📋 *Selecciona el grupo que quieres gestionar*\n\n"
+            "💡 Puedes tener varios grupos VIP o Comunidad: cada uno "
+            "mantiene sus precios, pagos y estadísticas por separado.",
+            reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown"
+        )
 
 async def test(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("✅ El bot funciona!")
@@ -2641,10 +2699,9 @@ async def total_earnings(update: Update, context: ContextTypes.DEFAULT_TYPE):
     total = await db.get_total_monthly_earnings()
     now = datetime.now(EC_TZ)
     await message.reply_text(
-        f"💰 *GANANCIAS TOTALES DEL MES*\n\n📅 {now.strftime('%B %Y')}\n💵 Total recaudado: *${total}*\n\n📊 Incluye todos los grupos configurados.",
+        f"💰 *GANANCIAS TOTALES DEL MES*\n\n📅 {now.strftime('%B %Y')}\n💵 Total recaudado: *{fmt_price(total)}*\n\n📊 Incluye todos los grupos configurados.",
         parse_mode="Markdown"
     )
-
 # ==================== AVISO DE FUEGO (REACCIÓN) ====================
 async def handle_reaction_fuego(update: Update, context: ContextTypes.DEFAULT_TYPE):
     reaction = update.message_reaction
@@ -3201,7 +3258,7 @@ async def info_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             u = await db.get_user_by_id_full(target_id, gid)
             g_obj = get_group_by_id(gid)
             g_name = safe_name(g_obj.get('group_name', 'VIP')) if g_obj else "Desconocido"
-            g_type_str = "VIP" if g_obj.get("type") == "VIP" else "Comunidad" if g_obj.get("type") == "COMUNIDAD" else "FREE"
+            g_type_str = "VIP" if g_obj and g_obj.get("type") == "VIP" else "Comunidad" if g_obj and g_obj.get("type") == "COMUNIDAD" else "FREE"
             
             if u:
                 spin_data = await db.get_spin_data(target_id, gid)
@@ -3243,25 +3300,30 @@ async def ruleta_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # 1. Si se usa dentro del grupo VIP
     if current_group and current_group.get("type") == "VIP":
         target_vip_group_id = chat_id
-        
-    # 2. Si se usa dentro del grupo FREE
+
+    # 2. Si se usa dentro del grupo FREE → VIP vinculado (directo,
     elif current_group and current_group.get("type") == "FREE":
         vip_group = find_linked_or_admin_group(current_group, "VIP")
         target_vip_group_id = vip_group.get("group_id") if vip_group else None
-            
+
     # 3. Si se usa en el chat privado del bot
     else:
         user_group_ids = await db.get_user_groups(user_id)
         if user_group_ids:
-            # 1. ¿Está en algún VIP?
+            vip_candidates = []
             for gid in user_group_ids:
                 g_obj = get_group_by_id(gid)
                 if g_obj and g_obj.get("type") == "VIP":
-                    target_vip_group_id = gid
-                    break
-            # 2. ¿Está en algún FREE? Derivar al VIP del admin
+                    u = await db.get_user_by_id(user_id, gid)
+                    end = normalize_dt(u.get('end_date')) if u else None
+                    is_active = bool(u and u.get('status') == 'active' and end and end > now_utc())
+                    vip_candidates.append((gid, is_active, end or datetime.min.replace(tzinfo=ZoneInfo("UTC"))))
+            if vip_candidates:
+                vip_candidates.sort(key=lambda t: (not t[1], -(t[2].timestamp() if t[1] else 0), t[0]))
+                target_vip_group_id = vip_candidates[0][0]
+            # 2. ¿Está en algún FREE? Derivar al VIP vinculado
             if not target_vip_group_id:
-                for gid in user_group_ids:
+                for gid in sorted(user_group_ids):
                     g_obj = get_group_by_id(gid)
                     if g_obj and g_obj.get("type") == "FREE":
                         vip_group = find_linked_or_admin_group(g_obj, "VIP")
@@ -3811,9 +3873,7 @@ async def menu_commands(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "• También puedes RESPONDER al mensaje de registro con `/add plan`\n"
         "• `/configpago group_id` - Configurar datos de pago\n"
         "• `/configfuego group_id @username` - Configurar contacto de Fuego\n"
-        "• `/configpago group_id` - Configurar datos de pago\n"
         "• `/configlink group_id link` - Configurar link de FREE o Comunidad\n"
-        "• `/configfuego group_id @username` - Configurar contacto de Fuego\n"
         "• `/configmsg group_id tipo` - Configurar mensajes del flujo\n"
         "• `/broadcast group_id` - Enviar mensaje masivo\n\n"
         "*Usuarios (VIP):*\n• `/pagar` - Ver datos de pago\n\n"
@@ -4001,7 +4061,7 @@ async def trial_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg += f"1️⃣ Trials: *{f_trials}*\n"
     msg += f"2️⃣ Ruleta: *{f_spins}* ({_pct(f_spins, f_trials)} del trial) {_drop(f_trials, f_spins)}\n"
     msg += f"3️⃣ Vió pago: *{f_leads}* ({_pct(f_leads, f_spins)} de la ruleta) {_drop(f_spins, f_leads)}\n"
-    msg += f"5️⃣ Pagó: *{f_paid}* ({_pct(f_paid, f_invoices)} de las facturas) {_drop(f_invoices, f_paid)}\n"
+    msg += f"4️⃣ Pagó: *{f_paid}* ({_pct(f_paid, f_leads)} de los leads) {_drop(f_leads, f_paid)}"
 
     keyboard = [_back_button(f"select_group_{group_id}")]
     if query:
@@ -5875,6 +5935,7 @@ async def _execute_spin(update: Update, context: ContextTypes.DEFAULT_TYPE, grou
             f"🎰 *ALERTA DE RULETA VIP*\n\n"
             f"👤 Usuario: {safe_name(query.from_user.first_name)}\n"
             f"🆔 ID: `{user_id}`\n"
+            f"📌 Grupo: {safe_name(group['group_name'])} (`{group_id}`)\n"
             f"🏆 Descuento: *{discount}% OFF*\n\n"
             f"💡 *Responde a este mensaje con /info para ver detalles.*",
             parse_mode="Markdown"
