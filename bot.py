@@ -48,6 +48,7 @@ if not DATABASE_URL:
 PLANS = {
     "trial":   {"minutes": 1440, "price": 0,   "name": "🎁 Trial"},
     "referido":{"minutes": 300,  "price": 0,   "name": "🎯 Premio Referido"},
+    "free":    {"minutes": 4320, "price": 0,   "name": "🎁 Gratis (3 días)"},
     "semanal": {"days": 7,       "price": 10,  "name": "📅 Semanal (7 días)"},
     "mensual": {"days": 30,      "price": 20,  "name": "📆 Mensual (30 días)"},
     "anual":   {"days": 365,     "price": 150, "name": "🏆 Anual (365 días)"}
@@ -141,6 +142,7 @@ async def update_group_settings(group_id: int, changes: dict) -> bool:
     """Único punto autorizado para mutar settings. Maneja RAM, DB y caché automáticamente."""
     CACHE_INVALIDATING_FIELDS = {
         "trial_minutes",
+        "free_minutes",
         "referral_reward_hours",
         "referral_goal", 
         "price_semanal", "price_mensual", "price_anual",
@@ -260,11 +262,12 @@ def get_group_plan_config(group_id: int, plan: str) -> dict:
         return base
     settings = group.get("settings", {})
     
-    if plan in ("trial", "referido"):
+    if plan in ("trial", "referido", "free"):
         if plan == "trial":
             mins = settings.get("trial_minutes", base.get("minutes", 1440))
+        elif plan == "free":
+            mins = int(settings.get("free_minutes", base.get("minutes", 1440)))
         else:
-            # Las horas de premio se guardan en settings, ej: 5 horas -> 300 mins
             hours_cfg = float(settings.get("referral_reward_hours", 5))
             mins = int(hours_cfg * 60)
             
@@ -272,11 +275,13 @@ def get_group_plan_config(group_id: int, plan: str) -> dict:
         h, m = divmod(mins, 60)
         if h >= 24:
             d = h // 24
-            base["name"] = f"🎯 Premio ({d} día{'s' if d != 1 else ''})"
+            dias = f"{d} día{'s' if d != 1 else ''}"
+            base["name"] = f"🎁 Gratis ({dias})" if plan == "free" else f"🎯 Premio ({dias})"
         elif h > 0:
-            base["name"] = f"🎯 Premio ({h}h {m}m)" if m else f"🎯 Premio ({h}h)"
+            hm = f"{h}h {m}m" if m else f"{h}h"
+            base["name"] = f"🎁 Gratis ({hm})" if plan == "free" else f"🎯 Premio ({hm})"
         else:
-            base["name"] = f"🎯 Premio ({m} min)"
+            base["name"] = f"🎁 Gratis ({m} min)" if plan == "free" else f"🎯 Premio ({m} min)"
             
     elif plan in ("semanal", "mensual", "anual"):
         base["days"]  = settings.get(f"duration_{plan}", base.get("days", 7))
@@ -742,8 +747,8 @@ async def _execute_subscription_flow(bot, reply_func, group_id: int, target_user
 
 async def _execute_combo_subscription_flow(bot, reply_func, vip_group_id: int, target_user_id: int, plan: str,
                                             custom_price: float = None, custom_days: int = None, is_renewal: bool = False):
-    if plan == "trial":
-        await reply_func("❌ El combo no aplica al plan trial. Usa `/add` normalmente.", parse_mode="Markdown")
+    if plan in ("trial", "free"):
+        await reply_func("❌ El combo no aplica a los planes gratuitos (trial/free). Usa `/add` normalmente.", parse_mode="Markdown")
         return
     vip_group = get_group_by_id(vip_group_id)
     if not vip_group or vip_group.get("type", "VIP") != "VIP":
@@ -1272,9 +1277,8 @@ class Database:
         config = get_group_plan_config(group_id, plan)
         effective_price = custom_price if custom_price is not None else config.get('price', 0)
         effective_days = custom_days if custom_days is not None else config.get('days', 7)
-        # FIX: 'referido' también usa minutos, no days
-        if plan in ("trial", "referido"):
-            effective_mins = config.get('minutes', 1440 if plan == "trial" else 300)
+        if plan in ("trial", "referido", "free"):
+            effective_mins = config.get('minutes', 1440 if plan == "trial" else 4320 if plan == "free" else 300)
         now = datetime.now(ZoneInfo("UTC"))
 
         async def _upsert(conn):
@@ -1295,9 +1299,8 @@ class Database:
                 else:
                     base_date = now
                     action = "REACTIVADO" if existing['status'] != 'active' else "ACTIVADO"
-                
-                # FIX: 'referido' usa minutos
-                if plan in ("trial", "referido"):
+            
+                if plan in ("trial", "referido", "free"):
                     end_date = base_date + timedelta(minutes=effective_mins)
                     dur_minutes = effective_mins
                     expiry_str = fmt_dt(end_date)
@@ -1309,9 +1312,8 @@ class Database:
                 fn = first_name or existing.get('first_name', '') or ''
                 uname = existing.get('username', f"user_{existing['user_id']}")
                 
-                # FIX: Si recibe horas de referido pero tiene plan de pago activo, NO sobreescribir el plan
                 final_plan = plan
-                if plan == "referido" and existing.get('plan') in ('semanal', 'mensual', 'anual'):
+                if plan in ("referido", "free") and existing.get('plan') in ('semanal', 'mensual', 'anual'):
                     final_plan = existing['plan']
                 
                 await cur.execute("""
@@ -1336,6 +1338,7 @@ class Database:
                 display = fn if fn else uname
                 return True, f"✅ *{display}* {action}\n📋 Plan: {final_plan} | 💰 {price_str}\n📅 Expira: {expiry_str}"
         return await self._run(_upsert)
+
 
     async def add_or_update_user(self, group_id: int, username: str, plan: str, first_name: str = "",
                                   custom_price: float = None, custom_days: int = None):
@@ -1560,7 +1563,8 @@ class Database:
                 elif filter_type == 'subscribed_only':
                     await cur.execute("""
                         SELECT DISTINCT u.user_id, u.username, u.first_name, u.group_id FROM users u
-                        WHERE u.group_id = %s AND u.plan != 'trial' AND u.status = 'active' AND u.end_date > NOW()
+                        WHERE u.group_id = %s AND u.plan NOT IN ('trial', 'referido', 'free')
+                          AND u.status = 'active' AND u.end_date > NOW()
                         ORDER BY u.user_id
                     """, (group_id,))
                 elif filter_type == 'expired_only':
@@ -2827,7 +2831,7 @@ async def handle_reply_add(update: Update, context: ContextTypes.DEFAULT_TYPE):
     target_type = args[2].lower()
     
     if plan not in PLANS:
-        await update.message.reply_text("❌ Plan inválido. Usa: trial, semanal, mensual, anual")
+        await update.message.reply_text("❌ Plan inválido. Usa: free, trial, referido, semanal, mensual, anual")
         return
         
     if target_type not in ("vip", "comunidad"):
@@ -2881,8 +2885,7 @@ async def add_user_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     target_type = context.args[2].lower()
     
     if plan not in PLANS:
-        await update.message.reply_text("❌ Plan inválido. Usa: trial, semanal, mensual, anual")
-        return
+        await update.message.reply_text("❌ Plan inválido. Usa: free, trial, referido, semanal, mensual, anual"); return
         
     if target_type not in ("vip", "comunidad"):
         await update.message.reply_text("❌ Grupo inválido. Debes especificar `vip` o `comunidad`.", parse_mode="Markdown")
@@ -3140,7 +3143,14 @@ async def _send_subscription_notification(bot, target_user_id: int, current_grou
     except Exception as e:
         logger.warning(f"No se pudo desmutear a {target_user_id} en {current_group}: {e}")
 
-    if is_renewal:
+    if plan == "free":
+        free_cfg = get_group_plan_config(current_group, "free")
+        free_str = fmt_minutes(free_cfg.get('minutes', 4320))
+        if is_renewal:
+            msg = f"🔄 *¡Tu suscripción gratuita fue extendida!*\n\nSe sumaron *{free_str}* más en *{group_name}*. ¡Sigue disfrutando! 🎁"
+        else:
+            msg = f"🎁 *¡Suscripción gratuita activada!*\n\nTienes *{free_str}* de acceso en *{group_name}* ({group_type}).\n\nCuando expire puedes seguir con un plan pago. ¡Disfruta! 🙌"
+    elif is_renewal:
         msg = f"🔄 *¡Tu suscripción ha sido renovada!*\n\nTu plan *{plan}* en *{group_name}* ha sido extendido. ¡Gracias! 🎉"
     else:
         msg = f"🎉 *¡Suscripción activada!*\n\nTu plan *{plan}* en *{group_name}* ({group_type}) ha sido activado. ¡Gracias!"
@@ -4579,15 +4589,18 @@ async def menu_group_settings(update: Update, context: ContextTypes.DEFAULT_TYPE
         return
         
     cfg_trial = get_group_plan_config(group_id, "trial")
+    cfg_free = get_group_plan_config(group_id, "free")
     cfg_semanal = get_group_plan_config(group_id, "semanal")
     cfg_mensual = get_group_plan_config(group_id, "mensual")
     cfg_anual = get_group_plan_config(group_id, "anual")
     
     trial_str = fmt_minutes(cfg_trial.get('minutes', 60))
+    free_str = fmt_minutes(cfg_free.get('minutes', 4320))
     ref_goal = group.get("settings", {}).get("referral_goal", 5)
     ref_hours = group.get("settings", {}).get("referral_reward_hours", 5)
     keyboard = [
         [InlineKeyboardButton(f"⏱ Trial: {trial_str}", callback_data=f"cfg_trial_{group_id}")],
+        [InlineKeyboardButton(f"🎁 Gratis (diferidos): {free_str}", callback_data=f"cfg_free_{group_id}")],
         [
             InlineKeyboardButton(f"💲 Semanal: {fmt_price(cfg_semanal['price'])}", callback_data=f"cfg_price_semanal_{group_id}"),
             InlineKeyboardButton(f"📅 {cfg_semanal.get('days', 7)} días", callback_data=f"cfg_dur_semanal_{group_id}")
@@ -4616,6 +4629,7 @@ async def menu_group_settings(update: Update, context: ContextTypes.DEFAULT_TYPE
     await query.edit_message_text(
         f"⚙️ *Configuración - {group['group_name']}*\n\n"
         f"• ⏱ *Trial:* {trial_str}\n"
+        f"• 🎁 *Gratis (diferidos):* {free_str}\n"
         f"• 📅 *Semanal:* {fmt_price(cfg_semanal['price'])} ({cfg_semanal.get('days', 7)} días)\n"
         f"• 📆 *Mensual:* {fmt_price(cfg_mensual['price'])} ({cfg_mensual.get('days', 30)} días)\n"
         f"• 🏆 *Anual:* {fmt_price(cfg_anual['price'])} ({cfg_anual.get('days', 365)} días)\n\n"
@@ -4637,6 +4651,24 @@ async def cfg_trial_request(update: Update, context: ContextTypes.DEFAULT_TYPE, 
         parse_mode="Markdown"
     )
 
+async def cfg_free_request(update: Update, context: ContextTypes.DEFAULT_TYPE, group_id: int):
+    query = update.callback_query
+    await query.answer()
+    _clear_input_states(context)
+    context.user_data['cfg_field'] = 'free_minutes'
+    context.user_data['cfg_group_id'] = group_id
+    cfg = get_group_plan_config(group_id, "free")
+    await query.edit_message_text(
+        f"🎁 *Duración de la suscripción gratuita*\n\n"
+        f"Se otorga manualmente con `/add ... free` a quienes reclaman su "
+        f"acceso por diferidos u otros medios no pagos.\n\n"
+        f"Valor actual: *{fmt_minutes(cfg.get('minutes', 4320))}*\n\n"
+        f"Envía el número de *minutos*:\n"
+        f"• 30 min = 30\n• 1 hora = 60\n• 1 día = 1440\n• 3 días = 4320\n• 7 días = 10080\n\n"
+        f"*Escribe 'cancelar' para cancelar.*",
+        parse_mode="Markdown"
+    )
+    
 async def cfg_price_request(update: Update, context: ContextTypes.DEFAULT_TYPE, group_id: int, plan: str):
     query = update.callback_query
     await query.answer()
@@ -4860,6 +4892,7 @@ async def handle_cfg_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     labels = {
         "trial_minutes":    f"Trial: *{fmt_minutes(value)}*",
+        "free_minutes":     f"Gratis (diferidos): *{fmt_minutes(value)}*",
         "price_semanal":    f"Precio semanal base: *{fmt_price(value)}*",
         "price_mensual":    f"Precio mensual base: *{fmt_price(value)}*",
         "price_anual":      f"Precio anual base: *{fmt_price(value)}*",
@@ -7022,6 +7055,7 @@ CALLBACK_PREFIXES = [
     ("cfg_combo_", lambda u, c, d: menu_combo_settings(u, c, int(d.replace("cfg_combo_", "")))),
     ("cfg_group_", lambda u, c, d: menu_group_settings(u, c, int(d.replace("cfg_group_", "")))),
     ("cfg_trial_", lambda u, c, d: cfg_trial_request(u, c, int(d.replace("cfg_trial_", "")))),
+    ("cfg_free_", lambda u, c, d: cfg_free_request(u, c, int(d.replace("cfg_free_", "")))),
     ("cfg_price_semanal_", lambda u, c, d: cfg_price_request(u, c, int(d.replace("cfg_price_semanal_", "")), "semanal")),
     ("cfg_price_mensual_", lambda u, c, d: cfg_price_request(u, c, int(d.replace("cfg_price_mensual_", "")), "mensual")),
     ("cfg_dur_semanal_", lambda u, c, d: cfg_duration_request(u, c, int(d.replace("cfg_dur_semanal_", "")), "semanal")),
