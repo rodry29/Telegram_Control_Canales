@@ -47,18 +47,12 @@ if not DATABASE_URL:
 
 PLANS = {
     "trial":   {"minutes": 1440, "price": 0,   "name": "🎁 Trial"},
-    "referido":{"minutes": 300,  "price": 0,   "name": "🎯 Premio Referido"},
-    "free":    {"minutes": 4320, "price": 0,   "name": "🎁 Gratis (3 días)"},
-    "semanal": {"days": 7,       "price": 10,  "name": "📅 Semanal (7 días)"},
-    "mensual": {"days": 30,      "price": 20,  "name": "📆 Mensual (30 días)"},
-    "anual":   {"days": 365,     "price": 150, "name": "🏆 Anual (365 días)"}
+    "referido":{"minutes": 120,  "price": 0,   "name": "🎯 Premio Referido"},
+    "free":    {"minutes": 4320, "price": 0,   "name": "🎁 Gratis"},
+    "semanal": {"days": 7,       "price": 3,  "name": "📅 Semanal (7 días)"},
+    "mensual": {"days": 30,      "price": 7,  "name": "📆 Mensual (30 días)"},
+    "anual":   {"days": 365,     "price": 50, "name": "🏆 Anual (365 días)"}
 }
-MUTE_PERMISSIONS = ChatPermissions(
-    can_send_messages=False, can_send_audios=False, can_send_documents=False,
-    can_send_photos=False, can_send_videos=False, can_send_video_notes=False,
-    can_send_voice_notes=False, can_send_polls=False, can_send_other_messages=False,
-    can_add_web_page_previews=False
-)
 UNMUTE_PERMISSIONS = ChatPermissions(
     can_send_messages=True, can_send_audios=True, can_send_documents=True,
     can_send_photos=True, can_send_videos=True, can_send_video_notes=True,
@@ -86,6 +80,13 @@ _known_members_cache: Dict[str, float] = {}
 _KNOWN_TTL = 3600
 _PAYMENT_COOLDOWN: Dict[str, datetime] = {}
 _LEAD_ALERT_COOLDOWN: Dict[str, datetime] = {}
+
+RETRYABLE_PGCODES = {
+    "08000", "08003", "08006", "08001", "08004",  
+    "53300",                                       
+    "40001",                                        
+    "40P01",                                        
+}
 
 def _is_known_member(key: str) -> bool:
     ts = _known_members_cache.get(key)
@@ -187,7 +188,6 @@ def find_linked_or_admin_group(start_group: dict, target_type: str) -> Optional[
     direct_key = {
         "VIP":       "linked_vip_group_id",
         "FREE":      "linked_free_group_id",
-        "COMUNIDAD": "linked_comunidad_group_id",
     }.get(target_type)
     start_id = start_group.get("group_id")
     start_type = start_group.get("type", "VIP")
@@ -204,7 +204,6 @@ def find_linked_or_admin_group(start_group: dict, target_type: str) -> Optional[
     inverse_key = {
         "VIP":       "linked_free_group_id",
         "FREE":      "linked_vip_group_id",
-        "COMUNIDAD": "linked_vip_group_id",
     }.get(target_type)
     if inverse_key:
         for g in GROUPS.values():
@@ -363,8 +362,8 @@ DEFAULT_WELCOME_MESSAGE = (
     "🎉 *¡Bienvenido al VIP!*\n\n"
     "✨ Tu prueba de *{trial_duration}* ha comenzado.\n"
     "📅 Expira a las: *{expiry_time}*\n\n"
-    "👥 ¿Sabías que también tenemos un Grupo Comunidad? Únete, mira, aporta y descarga contenido por tu cuenta.\n\n"
-    "🎰 *Gira la ruleta para descuento:*"
+    "Si el contenido te gusta, gira la ruleta para un descuento "
+    "antes de que termine tu prueba. 👇"
 )
 
 DEFAULT_REJECTION_MESSAGE = (
@@ -418,21 +417,6 @@ DEFAULT_CART_MESSAGES = [
     "⏳ *Tu acceso VIP te está esperando*\n\nEl contenido exclusivo sigue publicándose, ¡no te lo pierdas!\n\nAún puedes activar tu plan. Presiona el botón de abajo para ver los datos de pago.",
     "👋 *Última oportunidad*\n\nEsta será mi última notificación. No quiero que te pierdas el grupo VIP.\n\nSi cambias de opinión, aquí estaré esperándote con los planes disponibles."
 ]
-
-DEFAULT_COMUNIDAD_WELCOME_MESSAGE = (
-    "🎉 *¡Bienvenido a la Comunidad!*\n\n"
-    "✨ Tu prueba de *{trial_duration}* ha comenzado.\n"
-    "📅 Expira a las: *{expiry_time}*\n\n"
-    "Disfruta el contenido. Si te gusta, paga antes de que termine tu prueba para no perder el acceso.\n\n"
-)
-
-DEFAULT_COMUNIDAD_MUTED_MESSAGE = (
-    "🔇 *Has sido silenciado en {group_name}*\n\n"
-    "Tu prueba gratuita ya fue utilizada y no tienes una suscripción activa.\n\n"
-    "Puedes seguir viendo el contenido, pero no podrás participar (comentar o reaccionar) "
-    "hasta que actives tu plan.\n\n"
-    "💳 *¿Quieres desbloquear tu participación?*"
-)
     
 def format_message(template: str, variables: dict) -> str:
     if not template:
@@ -440,7 +424,7 @@ def format_message(template: str, variables: dict) -> str:
     
     safe_keys = {
         "user_name", "group_name", "username", "first_name", 
-        "channel_name", "vip_group_name", "free_group_name", "comunidad_group_name"
+        "channel_name", "vip_group_name", "free_group_name"
     }
     
     result = template
@@ -473,8 +457,7 @@ async def get_payment_keyboard(group_id: int, user_id: int, spin_data: Optional[
     settings = group.get("settings", {})
     admin_id = group.get("admin_id")
     payment_contact = settings.get("payment_contact", "").strip()
-    
-    # Lógica para determinar el enlace de contacto directo
+
     contact_url = None
     if payment_contact.isdigit():
         contact_url = f"tg://user?id={payment_contact}"
@@ -484,8 +467,8 @@ async def get_payment_keyboard(group_id: int, user_id: int, spin_data: Optional[
         contact_url = f"tg://user?id={admin_id}"
 
     keyboard = []
+    keyboard.append([InlineKeyboardButton("⏳ Mi tiempo restante", callback_data=f"clock_{group_id}_{user_id}")])
     
-    # Lógica para el botón de la ruleta (usando el dato pasado o consultando como fallback)
     if spin_data is None:
         spin_data = await db.get_spin_data(user_id, group_id)
     status = get_discount_status(spin_data)
@@ -743,107 +726,6 @@ async def _execute_subscription_flow(bot, reply_func, group_id: int, target_user
             await _mark_discount_if_any(target_user_id, group_id, plan, custom_price)
         except Exception as e:
             logger.warning(f"Error al marcar descuento para {target_user_id}: {e}")
-
-
-async def _execute_combo_subscription_flow(bot, reply_func, vip_group_id: int, target_user_id: int, plan: str,
-                                            custom_price: float = None, custom_days: int = None, is_renewal: bool = False):
-    if plan in ("trial", "free"):
-        await reply_func("❌ El combo no aplica a los planes gratuitos (trial/free). Usa `/add` normalmente.", parse_mode="Markdown")
-        return
-    vip_group = get_group_by_id(vip_group_id)
-    if not vip_group or vip_group.get("type", "VIP") != "VIP":
-        await reply_func("❌ El combo debe activarse desde un grupo VIP.", parse_mode="Markdown")
-        return
-    comunidad_group_id = vip_group.get("settings", {}).get("linked_comunidad_group_id")
-    if not comunidad_group_id or not get_group_by_id(comunidad_group_id):
-        await reply_func("❌ Este VIP no tiene un grupo Comunidad vinculado. Usa `/linkcomunidad` primero.", parse_mode="Markdown")
-        return
-
-    settings = vip_group.get("settings", {})
-    default_combo_price = settings.get(f"combo_price_{plan}")
-    if default_combo_price is None:
-        vip_cfg = get_group_plan_config(vip_group_id, plan)
-        com_cfg = get_group_plan_config(comunidad_group_id, plan)
-        default_combo_price = vip_cfg.get('price', 0) + com_cfg.get('price', 0)
-    final_price = custom_price if custom_price is not None else float(default_combo_price)
-
-    first_name = ""
-    username = f"user_{target_user_id}"
-    try:
-        member = await bot.get_chat_member(vip_group_id, target_user_id)
-        if member and member.user:
-            first_name = member.user.first_name or ""
-            username = member.user.username or f"user_{target_user_id}"
-    except Exception:
-        db_user = await db.get_user_by_id_full(target_user_id, vip_group_id)
-        if db_user:
-            first_name = db_user.get('first_name', '') or ''
-            username = db_user.get('username', '') or f"user_{target_user_id}"
-
-    existing_vip = await db.get_user_by_id(target_user_id, vip_group_id)
-    if not existing_vip:
-        await db.register_free_user(vip_group_id, target_user_id, username, first_name)
-    if is_renewal:
-        success_vip, msg_vip = await db.renew_user_subscription(vip_group_id, target_user_id, plan, final_price, custom_days, first_name)
-    else:
-        success_vip, msg_vip = await db.add_or_update_user_by_id(vip_group_id, target_user_id, plan, first_name, final_price, custom_days)
-
-    existing_com = await db.get_user_by_id(target_user_id, comunidad_group_id)
-    if not existing_com:
-        await db.register_free_user(comunidad_group_id, target_user_id, username, first_name)
-    if is_renewal:
-        success_com, msg_com = await db.renew_user_subscription(comunidad_group_id, target_user_id, plan, 0, custom_days, first_name)
-    else:
-        success_com, msg_com = await db.add_or_update_user_by_id(comunidad_group_id, target_user_id, plan, first_name, 0, custom_days)
-
-    action_text = "Renovación" if is_renewal else "Activación"
-    await reply_func(
-        f"✅ *{action_text} COMBO (VIP + Comunidad)*\n\n👑 *VIP:*\n{msg_vip}\n\n👥 *Comunidad:*\n{msg_com}\n\n"
-        f"💰 *Precio combo cobrado:* {fmt_price(final_price)}",
-        parse_mode="Markdown"
-    )
-
-    if success_vip or success_com:
-        for gid, success in [(vip_group_id, success_vip), (comunidad_group_id, success_com)]:
-            if success:
-                try:
-                    await bot.unban_chat_member(gid, target_user_id, only_if_banned=True)
-                except Exception as e:
-                    logger.warning(f"No se pudo desbanear a {target_user_id} en {gid}: {e}")
-                try:
-                    await bot.restrict_chat_member(gid, target_user_id, permissions=UNMUTE_PERMISSIONS)
-                    await db.clear_muted(target_user_id, gid)
-                except Exception:
-                    pass
-                try:
-                    await db.reset_rejoin_state(target_user_id, gid)
-                except Exception as e:
-                    logger.warning(f"reset_rejoin_state falló en combo para {target_user_id}/{gid}: {e}")
-                
-                # La ruleta solo se marca en el grupo VIP
-                if gid == vip_group_id:
-                    try:
-                        await _mark_discount_if_any(target_user_id, gid, plan, final_price)
-                    except Exception as e:
-                        logger.warning(f"_mark_discount_if_any falló en combo para {target_user_id}/{gid}: {e}")
-        
-        vip_link = vip_group.get("settings", {}).get("vip_invite_link", "").strip()
-        link_msg = f"\n\n🔗 *Enlace VIP:* {vip_link}" if vip_link else ""
-        
-        try:
-            await bot.send_message(
-                target_user_id,
-                f"🎉 *¡Tu combo VIP + Comunidad ha sido {'renovado' if is_renewal else 'activado'}!*\n\n"
-                f"👑 Acceso VIP: *{plan}*\n👥 Acceso Comunidad: *{plan}*{link_msg}\n\n¡Gracias por tu confianza! 🙌",
-                parse_mode="Markdown",
-                disable_web_page_preview=True
-            )
-        except Exception as e:
-            logger.warning(f"No se pudo notificar combo a {target_user_id}: {e}")
-# ==================== BASE DE DATOS ====================
-RETRYABLE_PGCODES = {
-    "08000", "08003", "08006", "08001", "57P03", "53300", "53200", "40001", "40P01"
-}
 
 class CircuitBreaker:
     def __init__(self, failure_threshold=10, recovery_timeout=15.0):
@@ -1118,6 +1000,13 @@ class Database:
                         THEN
                             ALTER TABLE users ADD COLUMN rejoin_promo_sent BOOLEAN DEFAULT FALSE;
                         END IF;
+
+                        -- users.ref_trial_used (ADD-1: trial por referido 1 vez por usuario)
+                        IF NOT EXISTS (SELECT 1 FROM information_schema.columns
+                                       WHERE table_name='users' AND column_name='ref_trial_used')
+                        THEN
+                            ALTER TABLE users ADD COLUMN ref_trial_used BOOLEAN DEFAULT FALSE;
+                        END IF;
                     END $$;
                 """)
                 
@@ -1219,22 +1108,50 @@ class Database:
                 return [row[0] for row in await cur.fetchall()]
         return await self._run(_get)
 
-    async def register_user_auto(self, group_id: int, user_id: int, username: str, first_name: str, source: str = "Directo"):
+    async def register_user_auto(self, group_id: int, user_id: int, username: str, first_name: str, source: str = "Directo", via_referral: bool = False):
         now = now_utc()
         trial_cfg = get_group_plan_config(group_id, "trial")
         trial_minutes = trial_cfg.get("minutes", 60)
+
+        ref_mins = None
+        if via_referral:
+            ref_mins = int((get_group_by_id(group_id) or {})
+                           .get("settings", {})
+                           .get("ref_trial_minutes", 120))
+
         async def _register(conn):
             async with conn.cursor(row_factory=dict_row) as cur:
-                await cur.execute("SELECT user_id, trial_used, status, end_date, plan, source FROM users WHERE user_id=%s AND group_id=%s FOR UPDATE", (user_id, group_id))
+                await cur.execute(
+                    "SELECT user_id, trial_used, ref_trial_used, status, end_date, plan, source "
+                    "FROM users WHERE user_id=%s AND group_id=%s FOR UPDATE",
+                    (user_id, group_id))
                 existing = await cur.fetchone()
+
+                # ══ CASO 1: primera vez que entra al VIP ══════════════════
                 if not existing:
+                    if via_referral:
+                        end_date = now + timedelta(minutes=ref_mins)
+                        await cur.execute("""
+                            INSERT INTO users (user_id, group_id, username, first_name, plan,
+                                start_date, end_date, trial_used, ref_trial_used, status, source)
+                            VALUES (%s,%s,%s,%s,'trial',%s,%s,TRUE,TRUE,'active','Referido')
+                        """, (user_id, group_id, username, first_name, now, end_date))
+                        await cur.execute("""
+                            INSERT INTO payments (user_id, group_id, username, first_name,
+                                plan, amount, duration_minutes, payment_date)
+                            VALUES (%s,%s,%s,%s,'referido',0,%s,%s)
+                        """, (user_id, group_id, username, first_name, ref_mins, now))
+                        return True, "ref_trial_nuevo", end_date
+
                     end_date = now + timedelta(minutes=trial_minutes)
                     await cur.execute("""INSERT INTO users (user_id, group_id, username, first_name, plan, start_date, end_date, trial_used, status, source) VALUES (%s,%s,%s,%s,'trial',%s,%s,TRUE,'active',%s)""", (user_id, group_id, username, first_name, now, end_date, source))
                     await cur.execute("""INSERT INTO payments (user_id, group_id, username, first_name, plan, amount, duration_minutes, payment_date) VALUES (%s,%s,%s,%s,'trial',0,%s,%s)""", (user_id, group_id, username, first_name, trial_minutes, now))
                     return True, "trial_nuevo", end_date
+
                 await cur.execute("UPDATE users SET username=%s, first_name=%s, source=%s, updated_at=NOW() WHERE user_id=%s AND group_id=%s", (username, first_name, source, user_id, group_id))
                 existing_end = normalize_dt(existing["end_date"])
-                
+
+                # ══ CASO 2: acceso vigente → reactivar y no tocar nada ════
                 if existing_end > now:
                     if existing["status"] != "active":
                         await cur.execute("UPDATE users SET status='active', kicked_at=NULL, updated_at=NOW() WHERE user_id=%s AND group_id=%s", (user_id, group_id))
@@ -1242,9 +1159,24 @@ class Database:
                         await cur.execute("UPDATE users SET kicked_at=NULL, updated_at=NOW() WHERE user_id=%s AND group_id=%s AND kicked_at IS NOT NULL", (user_id, group_id))
                     return True, "activo", existing["end_date"]
 
-                if existing.get("trial_used"): 
+                # ══ CASO 3 (NUEVO): sin acceso activo, vino por referido
+                if via_referral and not existing.get("ref_trial_used"):
+                    end_date = now + timedelta(minutes=ref_mins)
+                    await cur.execute("""UPDATE users SET plan='trial', start_date=%s, end_date=%s,
+                        trial_used=TRUE, ref_trial_used=TRUE, status='active', kicked_at=NULL,
+                        updated_at=NOW(), source='Referido'
+                        WHERE user_id=%s AND group_id=%s""", (now, end_date, user_id, group_id))
+                    await cur.execute("DELETE FROM warning_logs WHERE user_id=%s AND group_id=%s", (user_id, group_id))
+                    await cur.execute("""INSERT INTO payments (user_id, group_id, username, first_name,
+                        plan, amount, duration_minutes, payment_date)
+                        VALUES (%s,%s,%s,%s,'referido',0,%s,%s)""", (user_id, group_id, username, first_name, ref_mins, now))
+                    return True, "ref_trial_nuevo", end_date
+
+                # ══ CASO 4 (original): ya usó su trial → denegado ══════════
+                if existing.get("trial_used"):
                     return False, "sin_trial", None
-                
+
+                # ══ CASO 5 (original): trial normal de toda la vida ══════
                 end_date = now + timedelta(minutes=trial_minutes)
                 await cur.execute("""UPDATE users SET plan='trial', start_date=%s, end_date=%s, trial_used=TRUE, status='active', kicked_at=NULL, updated_at=NOW() WHERE user_id=%s AND group_id=%s""", (now, end_date, user_id, group_id))
                 await cur.execute("DELETE FROM warning_logs WHERE user_id=%s AND group_id=%s", (user_id, group_id))
@@ -1550,6 +1482,133 @@ class Database:
                         "active_count": len(active_trials), "expired_from_trial": expired_from_trial, "converted_users": converted_users}
         return await self._run(_get)
 
+    async def get_daily_metrics(self, group_id: int, free_group_id: int = None,
+                                days_back: int = 0) -> dict:
+        """ADD-3: todos los números del Registro Diario en una sola llamada.
+        days_back: 0 = hoy | 7 = últimos 7 días | 30 = últimos 30 días."""
+        now_ec = datetime.now(EC_TZ)
+        start_ec = now_ec.replace(hour=0, minute=0, second=0, microsecond=0) \
+                          - timedelta(days=days_back)
+        start = start_ec.astimezone(ZoneInfo("UTC"))   
+        async def _get(conn):
+            async with conn.cursor(row_factory=dict_row) as cur:
+                out = {}
+
+                # ── BLOQUE 1: usuarios del VIP ─────────────────────────────
+                await cur.execute("""
+                    SELECT
+                      COUNT(*) FILTER (WHERE plan='trial' AND start_date >= %s
+                                        AND source IS DISTINCT FROM 'Referido')      AS trials_activados,
+                      COUNT(*) FILTER (WHERE plan='trial' AND status='expired'
+                                        AND end_date >= %s AND end_date <= NOW())   AS trials_expirados,
+                      COUNT(*) FILTER (WHERE source='Referido' AND start_date >= %s) AS ref_entradas,
+                      COUNT(*) FILTER (WHERE last_rejoin_attempt >= %s)             AS reintentos,
+                      COUNT(*) FILTER (WHERE status='active' AND end_date > NOW())  AS vip_activos
+                    FROM users WHERE group_id=%s
+                """, (start, start, start, start, group_id))
+                out.update(await cur.fetchone())
+
+                # ── BLOQUE 2: usuarios del canal FREE (vinculado) ───────────
+                if free_group_id:
+                    await cur.execute("""
+                        SELECT
+                          COUNT(*) FILTER (WHERE created_at >= %s)                                  AS free_entradas,
+                          COUNT(*) FILTER (WHERE created_at >= %s AND source='Directo')             AS free_directas,
+                          COUNT(*) FILTER (WHERE created_at >= %s
+                                            AND (source LIKE 'Link%' OR source LIKE 'Post:%'))      AS free_por_link,
+                          COUNT(*)                                                               AS free_miembros
+                        FROM users WHERE group_id=%s AND plan='FREE'
+                    """, (start, start, start, free_group_id))
+                    out.update(await cur.fetchone())
+                else:
+                    out.update({"free_entradas": 0, "free_directas": 0,
+                                "free_por_link": 0, "free_miembros": 0})
+
+                # ── BLOQUE 3: pagos (gratis + compras + ingresos) ────────────
+                await cur.execute("""
+                    SELECT
+                      COALESCE(SUM(duration_minutes) FILTER (
+                          WHERE plan IN ('trial','referido','free')
+                            AND payment_date >= %s), 0)/60.0                       AS horas_gratis,
+                      COUNT(*) FILTER (WHERE amount > 0 AND payment_date >= %s)     AS aportes,
+                      COALESCE(SUM(amount) FILTER (
+                          WHERE amount > 0 AND payment_date >= %s), 0)              AS ingresos,
+                      COALESCE(SUM(duration_minutes) FILTER (
+                          WHERE amount > 0 AND plan IN ('semanal','mensual','anual')
+                            AND payment_date >= %s), 0)/1440.0                      AS dias_vip
+                    FROM payments WHERE group_id=%s
+                """, (start, start, start, start, group_id))
+                out.update(await cur.fetchone())
+
+                # ── BLOQUE 4: compras nuevas (primer pago de la vida) ────────
+                await cur.execute("""
+                    SELECT
+                      COUNT(*) FILTER (WHERE p.amount > 0 AND p.payment_date >= %s
+                          AND NOT EXISTS (SELECT 1 FROM payments p2
+                              WHERE p2.user_id = p.user_id AND p2.group_id = p.group_id
+                                AND p2.amount > 0 AND p2.payment_date < p.payment_date))
+                          AS compras_nuevas
+                    FROM payments p
+                    WHERE p.group_id=%s AND p.amount > 0 AND p.payment_date >= %s
+                """, (start, group_id, start))
+                out.update(await cur.fetchone())
+
+                # ── BLOQUE 5: ruleta ─────────────────────────────────────────
+                await cur.execute("""
+                    SELECT
+                      COUNT(*) FILTER (WHERE last_spin >= %s)                        AS spins,
+                      COUNT(*) FILTER (WHERE used = FALSE AND expires_at > NOW())    AS spins_activos,
+                      COUNT(*) FILTER (WHERE used = FALSE AND expires_at <= NOW())   AS spins_expirados,
+                      COUNT(*) FILTER (WHERE used = TRUE)                             AS spins_usados
+                    FROM discount_spins WHERE group_id=%s
+                """, (start, group_id))
+                out.update(await cur.fetchone())
+
+                # ── BLOQUE 6: DMs (broadcasts + avisos) ───────────────────────
+                await cur.execute("""
+                    SELECT
+                      (SELECT COALESCE(SUM(success_count),0) FROM broadcast_logs
+                         WHERE group_id=%s AND sent_at >= %s)   AS dm_broadcast,
+                      (SELECT COUNT(*) FROM warning_logs
+                         WHERE group_id=%s AND sent_at >= %s)   AS dm_avisos
+                """, (group_id, start, group_id, start))
+                out.update(await cur.fetchone())
+
+                # ── BLOQUE 7: orígenes (7 días, para tus links del community) ─
+                out["origenes_free"] = []
+                out["origenes_vip"] = []
+                if free_group_id:
+                    await cur.execute("""
+                        SELECT source, COUNT(*) AS n FROM users
+                        WHERE group_id=%s AND created_at >= NOW() - INTERVAL '7 days'
+                        GROUP BY source ORDER BY n DESC LIMIT 10
+                    """, (free_group_id,))
+                    out["origenes_free"] = await cur.fetchall()
+                await cur.execute("""
+                    SELECT source, COUNT(*) AS n FROM users
+                    WHERE group_id=%s AND created_at >= NOW() - INTERVAL '7 days'
+                    GROUP BY source ORDER BY n DESC LIMIT 10
+                """, (group_id,))
+                out["origenes_vip"] = await cur.fetchall()
+
+                # ── BLOQUE 8: conversión de referidos (histórico del grupo) ──
+                await cur.execute("""
+                    SELECT
+                      COUNT(*) AS ref_total,
+                      COALESCE(SUM(CASE WHEN EXISTS (
+                          SELECT 1 FROM payments p
+                          WHERE p.user_id = u.user_id
+                            AND p.group_id = u.group_id
+                            AND p.amount > 0
+                      ) THEN 1 ELSE 0 END), 0) AS ref_pagaron
+                    FROM users u
+                    WHERE u.group_id = %s AND u.ref_trial_used = TRUE
+                """, (group_id,))
+                out.update(await cur.fetchone())
+
+                return out
+        return await self._run(_get)
+    
     async def get_broadcast_targets(self, group_id: int, filter_type: str) -> list:
         async def _get(conn):
             async with conn.cursor(row_factory=dict_row) as cur:
@@ -1649,10 +1708,33 @@ class Database:
         return {
             "enabled": False,
             "warnings": [
-                {"minutes_before": 15, "message": "⏳ *Tu trial expira en {minutes_left} minutos*\n\n📅 Expira: {expiry_time}\n\n💳 ¿Quieres seguir disfrutando del contenido?\nPresiona el botón para ver los datos de pago:"}
+                {"minutes_before": 60, "message": (
+                    "⏳ *{user_name}, aviso de tiempo*\n\n"
+                    "Te quedan *{minutes_left} minutos* de prueba en "
+                    "*{group_name}*.\n\n📅 Expira: *{expiry_time}*.\n\n"
+                    "Si te gusta lo que ves, los planes están a un botón.")},
+                {"minutes_before": 20, "message": (
+                    "⏳ *Tu prueba está por terminar*\n\n"
+                    "Te quedan *{minutes_left} minutos*. Renueva antes de "
+                    "expirar y no pierdes el acceso ni el contenido que ya "
+                    "estás viendo.\n\n📅 Expira: *{expiry_time}*.")},
+                {"minutes_before": 5, "message": (
+                    "🔥 *ÚLTIMOS {minutes_left} MINUTOS, {user_name}*\n\n"
+                    "En *{expiry_time}* pierdes el acceso a *{group_name}*.\n"
+                    "Presiona el botón y sigue dentro. 👇")},
             ]
         }
 
+    async def seed_warnings(update, context):
+        if update.effective_user.id != SUPER_ADMIN_ID and update.effective_user.id not in EXTRA_ADMINS:
+            return
+        n = 0
+        for g in get_all_groups_snapshot():
+            if g.get("type", "VIP") == "VIP":
+                await db.save_warning_config(g["group_id"], DEFAULT_WARNING_CONFIG)
+                n += 1
+        await update.message.reply_text(f"✅ Avisos activados en {n} grupos VIP.")
+    
     async def save_warning_config(self, group_id: int, config: dict):
         async def _save(conn):
             async with conn.cursor() as cur:
@@ -1925,10 +2007,20 @@ class Database:
                 await cur.execute("""
                     INSERT INTO pending_referrals (user_id, referrer_id)
                     VALUES (%s, %s)
-                    ON CONFLICT (user_id) DO UPDATE SET referrer_id = EXCLUDED.referrer_id
+                    ON CONFLICT (user_id) DO UPDATE SET referrer_id = EXCLUDED.referrer_id, created_at = NOW()
                 """, (user_id, referrer_id))
         await self._run(_set)
 
+    async def has_pending_referral(self, user_id: int) -> bool:
+        async def _get(conn):
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    "SELECT 1 FROM pending_referrals "
+                    "WHERE user_id = %s AND created_at >= NOW() - INTERVAL '7 days'",
+                    (user_id,))
+                return await cur.fetchone() is not None
+        return await self._run(_get)
+    
     async def check_and_clear_pending_referral(self, user_id: int) -> Optional[int]:
         async def _get(conn):
             async with conn.cursor() as cur:
@@ -1979,6 +2071,7 @@ class Database:
                 """, (group_id,))
                 return await cur.fetchall()
         return await self._run(_get)
+
 # ==================== INSTANCIAS GLOBALES ====================
 db = Database(DATABASE_URL)
 scheduler = AsyncIOScheduler()
@@ -2068,24 +2161,6 @@ async def _kick_user_with_retry(group_id: int, user_id: int, retries: int = 3) -
     logger.error(f"❌ No se pudo expulsar al usuario {user_id} tras {retries} intentos")
     return False
 
-async def _mute_user_with_retry(group_id: int, user_id: int, retries: int = 3) -> bool:
-    for attempt in range(retries):
-        try:
-            await bot_app.bot.restrict_chat_member(group_id, user_id, permissions=MUTE_PERMISSIONS)
-            await db.mark_muted(user_id, group_id)
-            logger.info(f"🔇 Usuario {user_id} silenciado en {group_id}")
-            return True
-        except TelegramError as e:
-            error_str = str(e).lower()
-            if any(p in error_str for p in ["not enough rights", "bot is not a member", "chat not found", "user not found", "user_id_invalid"]):
-                logger.error(f"❌ Error no recuperable silenciando {user_id}: {e}")
-                return False
-            wait = 2 ** attempt
-            logger.warning(f"⚠️ Intento {attempt+1}/{retries} fallido silenciando {user_id}: {e}. Reintentando en {wait}s")
-            await asyncio.sleep(wait)
-    logger.error(f"❌ No se pudo silenciar a {user_id} tras {retries} intentos")
-    return False
-
 async def _unmute_user_and_unban(group_id: int, user_id: int):
     try:
         await bot_app.bot.restrict_chat_member(group_id, user_id, permissions=UNMUTE_PERMISSIONS)
@@ -2171,28 +2246,6 @@ def get_channels() -> List[Dict[str, Any]]:
                 if g.get("type") == "FREE" and g.get("admin_id") == vip.get("admin_id"):
                     free_group = g
                     break
-
-        # Buscar grupo Comunidad vinculado
-        comunidad_group = None
-        com_id = vip.get("settings", {}).get("linked_comunidad_group_id")
-        if com_id:
-            cg = get_group_by_id(com_id)
-            if cg and cg.get("type") == "COMUNIDAD":
-                comunidad_group = cg
-        if not comunidad_group:
-            for g in sorted(GROUPS.values(), key=lambda x: x["group_id"]):
-                if g.get("type") == "COMUNIDAD" and g.get("settings", {}).get("linked_vip_group_id") == vip_id:
-                    comunidad_group = g
-                    break
-
-        channel_name = vip.get("settings", {}).get("channel_name", vip["group_name"])
-
-        channels.append({
-            "channel_name": channel_name,
-            "vip": vip,
-            "free": free_group,
-            "comunidad": comunidad_group
-        })
     return channels
 
 async def _show_vip_info(send_func, user_id: int, group: dict):
@@ -2297,7 +2350,6 @@ async def show_channel_selector(send_func, user_id: int):
 async def show_channel_menu(send_func, user_id: int, channel: dict):
     vip = channel['vip']
     free = channel.get('free')
-    comunidad = channel.get('comunidad')
     group_id = vip['group_id']
     custom = await db.get_group_messages(group_id)
     
@@ -2309,11 +2361,9 @@ async def show_channel_menu(send_func, user_id: int, channel: dict):
         'channel_name': channel['channel_name'],
         'vip_group_name': vip['group_name'],
         'free_group_name': free['group_name'] if free else "N/A",
-        'comunidad_group_name': comunidad['group_name'] if comunidad else "N/A"
     })
 
     free_link = free.get("settings", {}).get("invite_link", "") if free else ""
-    com_link = comunidad.get("settings", {}).get("invite_link", "") if comunidad else ""
     
     keyboard = []
     
@@ -2321,11 +2371,6 @@ async def show_channel_menu(send_func, user_id: int, channel: dict):
         keyboard.append([InlineKeyboardButton("📢 Grupo Free", url=free_link)])
     elif free:
         keyboard.append([InlineKeyboardButton("📢 Grupo Free (sin link)", callback_data="no_free_link")])
-    
-    if com_link:
-        keyboard.append([InlineKeyboardButton("👥 Grupo Comunidad", url=com_link)])
-    elif comunidad:
-        keyboard.append([InlineKeyboardButton("👥 Grupo Comunidad (sin link)", callback_data="no_free_link")])
     
     keyboard.append([InlineKeyboardButton("🔥 Grupo VIP", callback_data=f"channel_vip_{group_id}")])
     await send_func(desc, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
@@ -2402,6 +2447,7 @@ async def ref_link_callback(update: Update, context: ContextTypes.DEFAULT_TYPE, 
         
     goal = group.get("settings", {}).get("referral_goal", 5)
     ref_hours = group.get("settings", {}).get("referral_reward_hours", 5)
+    ref_trial = group.get("settings", {}).get("ref_trial_minutes", 120)
     points = await db.get_referral_points(user_id, vip_group_id)
     
     link = f"https://t.me/{BOT_USERNAME}?start=ref_{user_id}"
@@ -2410,6 +2456,7 @@ async def ref_link_callback(update: Update, context: ContextTypes.DEFAULT_TYPE, 
         f"🎯 *Programa de Referidos - {group['group_name']}*\n\n"
         f"Invita a gente a unirse al VIP usando tu enlace exclusivo.\n"
         f"Por *{goal}* persona que se una, recibirás *{int(ref_hours)} hora de VIP GRATIS (contenido descargable)*.\n\n"
+        f"🎁 Quien use tu enlace entra al VIP con *{fmt_minutes(ref_trial)} de prueba* al instante.\n\n"
         f"🔗 *Tu enlace de invitación:*\n`{link}`\n\n"
         f"📊 *Tu progreso actual:*\n"
         f"Amigos unidos: *{points}*\n"
@@ -2547,7 +2594,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         group = user_groups[0]
         context.user_data['current_group'] = group['group_id']
         
-        if group.get("type") == "COMUNIDAD":
+        if group.get("type") == "VIP":
             cfg = get_group_plan_config(group['group_id'], "trial")
             cfg_s = get_group_plan_config(group['group_id'], "semanal")
             cfg_m = get_group_plan_config(group['group_id'], "mensual")
@@ -2557,27 +2604,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 [InlineKeyboardButton("💰 Ganancias", callback_data="earnings")],
                 [InlineKeyboardButton("📥 Exportar mes", callback_data="export_month")],
                 [InlineKeyboardButton("📊 Estadísticas", callback_data="trial_stats")],
-                [InlineKeyboardButton("⚙️ Precios y Trial", callback_data=f"cfg_group_{group['group_id']}")],
-                [InlineKeyboardButton("📝 Configurar Mensajes", callback_data=f"cfg_messages_{group['group_id']}")],
-                [InlineKeyboardButton("📢 Broadcast Trial", callback_data="broadcast_menu")],
-            ]
-            await send(
-                f"👥 *Panel Comunidad - {group['group_name']}*\n\n🆔 ID: `{group['group_id']}`\n👑 Admin: `{group['admin_id']}`\n\n"
-                f"💡 *Tarifas actuales:*\n• ⏱ Trial: {fmt_minutes(cfg.get('minutes', 1440))}\n"
-                f"• 📅 Semanal: ${cfg_s['price']}\n• 📆 Mensual: ${cfg_m['price']}\n\n"
-                f"🤝 Para activar combos con el VIP vinculado usa `/addcombo` desde ese grupo VIP.",
-                reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown"
-            )
-        elif group.get("type") == "VIP":
-            cfg = get_group_plan_config(group['group_id'], "trial")
-            cfg_s = get_group_plan_config(group['group_id'], "semanal")
-            cfg_m = get_group_plan_config(group['group_id'], "mensual")
-            keyboard = [
-                [InlineKeyboardButton("➕ Agregar usuario", callback_data="add_user")],
-                [InlineKeyboardButton("📊 Usuarios activos", callback_data="list_active")],
-                [InlineKeyboardButton("💰 Ganancias", callback_data="earnings")],
-                [InlineKeyboardButton("📥 Exportar mes", callback_data="export_month")],
-                [InlineKeyboardButton("📊 Estadísticas", callback_data="trial_stats")],
+                [InlineKeyboardButton("📈 Métricas Excel", callback_data=f"mtr_{group['group_id']}_dia")],
                 [InlineKeyboardButton("⚙️ Precios y Trial", callback_data=f"cfg_group_{group['group_id']}")],
                 [InlineKeyboardButton("📝 Configurar Mensajes", callback_data=f"cfg_messages_{group['group_id']}")],
                 [InlineKeyboardButton("📢 Broadcast", callback_data="broadcast_menu")],
@@ -2585,8 +2612,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await send(
                 f"👑 *Panel VIP - {group['group_name']}*\n\n🆔 ID: `{group['group_id']}`\n👑 Admin: `{group['admin_id']}`\n\n"
                 f"💡 *Tarifas actuales:*\n• ⏱ Trial: {fmt_minutes(cfg.get('minutes', 1440))}\n"
-                f"• 📅 Semanal: ${cfg_s['price']}\n• 📆 Mensual: ${cfg_m['price']}\n\n"
-                f"🤝 Usa `/addcombo` para activar VIP + Comunidad al vez.",
+                f"• 📅 Semanal: ${cfg_s['price']}\n• 📆 Mensual: ${cfg_m['price']}\n\n",        
                 reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown"
             )
         else: # FREE
@@ -2605,7 +2631,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             keyboard.append([InlineKeyboardButton(f"{emoji} {group['group_name']}", callback_data=f"select_group_{group['group_id']}")])
         await send(
             "📋 *Selecciona el grupo que quieres gestionar*\n\n"
-            "💡 Puedes tener varios grupos VIP o Comunidad: cada uno "
+            "💡 Puedes tener varios grupos VIP "
             "mantiene sus precios, pagos y estadísticas por separado.",
             reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown"
         )
@@ -2630,7 +2656,6 @@ async def menu_view_groups(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await query.answer()
     keyboard = [
         [InlineKeyboardButton("👑 Grupos VIP", callback_data="view_vip_groups")],
-        [InlineKeyboardButton("👥 Grupos Comunidad", callback_data="view_comunidad_groups")],
         [InlineKeyboardButton("📋 Grupos FREE", callback_data="view_free_groups")],
         _back_button("menu_groups"),
     ]
@@ -2644,29 +2669,7 @@ async def select_group(update: Update, context: ContextTypes.DEFAULT_TYPE, group
         await query.edit_message_text("❌ Grupo no encontrado")
         return
     context.user_data['current_group'] = group_id
-    if group.get("type") == "COMUNIDAD":
-        cfg = get_group_plan_config(group_id, "trial")
-        cfg_s = get_group_plan_config(group_id, "semanal")
-        cfg_m = get_group_plan_config(group_id, "mensual")
-        keyboard = [
-            [InlineKeyboardButton("➕ Agregar usuario", callback_data="add_user")],
-            [InlineKeyboardButton("📊 Usuarios activos", callback_data="list_active")],
-            [InlineKeyboardButton("💰 Ganancias", callback_data="earnings")],
-            [InlineKeyboardButton("📥 Exportar mes", callback_data="export_month")],
-            [InlineKeyboardButton("📊 Estadísticas Trial", callback_data="trial_stats")],
-            [InlineKeyboardButton("⚙️ Precios y Trial", callback_data=f"cfg_group_{group_id}")],
-            [InlineKeyboardButton("📝 Configurar Mensajes", callback_data=f"cfg_messages_{group_id}")],
-            [InlineKeyboardButton("📢 Broadcast Trial", callback_data="broadcast_menu")],
-        ]
-        await query.edit_message_text(
-            f"👥 *Panel Comunidad - {group['group_name']}*\n\n🆔 ID: `{group['group_id']}`\n👑 Admin: `{group['admin_id']}`\n\n"
-            f"💡 *Tarifas actuales:*\n• ⏱ Trial: {fmt_minutes(cfg.get('minutes', 1440))}\n"
-            f"• 📅 Semanal: ${cfg_s['price']}\n• 📆 Mensual: ${cfg_m['price']}\n\n"
-            f"🤝 Para activar combos con el VIP vinculado usa `/addcombo` desde ese grupo VIP.",
-            reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown"
-        )
-
-    elif group.get("type") == "VIP":
+    if group.get("type") == "VIP":
         cfg = get_group_plan_config(group_id, "trial")
         cfg_s = get_group_plan_config(group_id, "semanal")
         cfg_m = get_group_plan_config(group_id, "mensual")
@@ -2683,8 +2686,7 @@ async def select_group(update: Update, context: ContextTypes.DEFAULT_TYPE, group
         await query.edit_message_text(
             f"👑 *Panel VIP - {group['group_name']}*\n\n🆔 ID: `{group['group_id']}`\n👑 Admin: `{group['admin_id']}`\n\n"
             f"💡 *Tarifas actuales:*\n• ⏱ Trial: {fmt_minutes(cfg.get('minutes', 1440))}\n"
-            f"• 📅 Semanal: ${cfg_s['price']}\n• 📆 Mensual: ${cfg_m['price']}\n\n"
-            f"🤝 Usa `/addcombo` para activar VIP + Comunidad al vez.",
+            f"• 📅 Semanal: ${cfg_s['price']}\n• 📆 Mensual: ${cfg_m['price']}\n\n",
             reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown"
         )
         
@@ -2759,9 +2761,9 @@ async def handle_reaction_fuego(update: Update, context: ContextTypes.DEFAULT_TY
     logger.info(f"✅ Aviso de Fuego enviado a {user_id}")
 
 def _resolve_group_from_type(update: Update, context: ContextTypes.DEFAULT_TYPE, target_type: str) -> Optional[int]:
-    """Resuelve el group_id real basado en si el admin pidió 'vip' o 'comunidad'."""
+    """Resuelve el group_id real basado en si el admin pidió 'vip'."""
     target_type = target_type.lower()
-    if target_type not in ("vip", "comunidad"):
+    if target_type not in ("vip"):
         return None
         
     chat_id = update.effective_chat.id
@@ -2783,22 +2785,8 @@ def _resolve_group_from_type(update: Update, context: ContextTypes.DEFAULT_TYPE,
     if target_type == "vip":
         if current_type == "VIP":
             return base_group_id
-        elif current_type == "COMUNIDAD":
-            return base_group.get("settings", {}).get("linked_vip_group_id")
         elif current_type == "FREE":
             return base_group.get("settings", {}).get("linked_vip_group_id")
-                
-    elif target_type == "comunidad":
-        if current_type == "COMUNIDAD":
-            return base_group_id
-        elif current_type == "VIP":
-            return base_group.get("settings", {}).get("linked_comunidad_group_id")
-        elif current_type == "FREE":
-            vip_id = base_group.get("settings", {}).get("linked_vip_group_id")
-            if vip_id:
-                vip_group = get_group_by_id(vip_id)
-                if vip_group:
-                    return vip_group.get("settings", {}).get("linked_comunidad_group_id")
     return None
     
 async def handle_reply_add(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -2824,7 +2812,7 @@ async def handle_reply_add(update: Update, context: ContextTypes.DEFAULT_TYPE):
         
     args = update.message.text.split()
     if len(args) < 3:
-        await update.message.reply_text("❌ *Uso (respondiendo):* `/add plan grupo`\n\n*Ejemplos:*\n• `/add mensual vip`\n• `/add semanal comunidad`", parse_mode="Markdown")
+        await update.message.reply_text("❌ *Uso (respondiendo):* `/add plan grupo`\n\n*Ejemplos:*\n• `/add mensual vip`\n•", parse_mode="Markdown")
         return
         
     plan = args[1].lower()
@@ -2834,8 +2822,8 @@ async def handle_reply_add(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("❌ Plan inválido. Usa: free, trial, referido, semanal, mensual, anual")
         return
         
-    if target_type not in ("vip", "comunidad"):
-        await update.message.reply_text("❌ Grupo inválido. Debes especificar `vip` o `comunidad`.", parse_mode="Markdown")
+    if target_type not in ("vip"):
+        await update.message.reply_text("❌ Grupo inválido. Debes especificar `vip`.", parse_mode="Markdown")
         return
         
     current_group = _resolve_group_from_type(update, context, target_type)
@@ -2873,9 +2861,9 @@ async def add_user_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if len(context.args) < 3:
         await update.message.reply_text(
             "❌ *Uso:* `/add @username|ID plan grupo [precio] [días]`\n\n"
-            "*Ejemplos:*\n• `/add @juan mensual vip`\n• `/add 123456 semanal comunidad`\n"
+            "*Ejemplos:*\n• `/add @juan mensual vip`\n"
             "• `/add @juan mensual vip 5.99`\n\n"
-            "💡 *Grupos permitidos:* `vip` o `comunidad`",
+            "💡 *Grupos permitidos:* `vip`",
             parse_mode="Markdown"
         )
         return
@@ -2887,8 +2875,8 @@ async def add_user_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if plan not in PLANS:
         await update.message.reply_text("❌ Plan inválido. Usa: free, trial, referido, semanal, mensual, anual"); return
         
-    if target_type not in ("vip", "comunidad"):
-        await update.message.reply_text("❌ Grupo inválido. Debes especificar `vip` o `comunidad`.", parse_mode="Markdown")
+    if target_type not in ("vip"):
+        await update.message.reply_text("❌ Grupo inválido. Debes especificar `vip`.", parse_mode="Markdown")
         return
         
     current_group = _resolve_group_from_type(update, context, target_type)
@@ -2933,170 +2921,6 @@ async def add_user_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await _execute_subscription_flow(
         context.bot, update.message.reply_text, current_group, target_user_id, plan, custom_price, custom_days, is_renewal=False
     )
-
-async def handle_reply_addcombo(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not update.message or not update.message.reply_to_message: return
-    if not update.message.text or not update.message.text.startswith('/addcombo'): return
-    if not await _require_bot_reply(update, context):
-        return
-        
-    user_id = update.effective_user.id
-    chat_id = update.effective_chat.id
-    text = update.message.reply_to_message.text or update.message.reply_to_message.caption or ""
-    target_user_id, target_group_id, _, _ = extract_user_from_reply(text)
-    if not target_user_id:
-        await update.message.reply_text("❌ No pude encontrar el ID del usuario en el mensaje.", parse_mode="Markdown")
-        return
-    current_group = target_group_id or context.user_data.get('current_group') or (chat_id if update.effective_chat.type in ("group", "supergroup") else None)
-    if not current_group or not can_manage_group(user_id, current_group):
-        await update.message.reply_text("❌ No autorizado para gestionar este grupo")
-        return
-    args = update.message.text.split()
-    if len(args) < 2:
-        await update.message.reply_text("❌ *Uso:* `/addcombo plan [precio] [días]`", parse_mode="Markdown")
-        return
-    plan = args[1].lower()
-    if plan not in ("semanal", "mensual", "anual"):
-        await update.message.reply_text("❌ Plan inválido. Usa: semanal, mensual, anual"); return
-    custom_price = None; custom_days = None
-    if len(args) >= 3:
-        try:
-            custom_price = float(args[2].replace(",", "."))
-            if custom_price < 0: raise ValueError
-        except ValueError:
-            await update.message.reply_text("❌ Precio inválido"); return
-    if len(args) >= 4:
-        try:
-            custom_days = int(args[3])
-            if custom_days <= 0: raise ValueError
-        except ValueError:
-            await update.message.reply_text("❌ Días inválidos"); return
-    await _execute_combo_subscription_flow(context.bot, update.message.reply_text, current_group, target_user_id, plan, custom_price, custom_days, is_renewal=False)
-
-async def addcombo_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.message and update.message.reply_to_message:
-        await handle_reply_addcombo(update, context)
-        return
-    current_group = await require_group(update, context)
-    if not current_group:
-        await update.message.reply_text("❌ Usa /start primero o no estás autorizado")
-        return
-    if len(context.args) < 2:
-        await update.message.reply_text("❌ *Uso:* `/addcombo @username|ID plan [precio] [días]`", parse_mode="Markdown")
-        return
-    identifier = context.args[0].replace("@", "")
-    plan = context.args[1].lower()
-    if plan not in ("semanal", "mensual", "anual"):
-        await update.message.reply_text("❌ Plan inválido. Usa: semanal, mensual, anual"); return
-    custom_price = None; custom_days = None
-    if len(context.args) >= 3:
-        try:
-            custom_price = float(context.args[2].replace(",", "."))
-            if custom_price < 0: raise ValueError
-        except ValueError:
-            await update.message.reply_text("❌ Precio inválido"); return
-    if len(context.args) >= 4:
-        try:
-            custom_days = int(context.args[3])
-            if custom_days <= 0: raise ValueError
-        except ValueError:
-            await update.message.reply_text("❌ Días inválidos"); return
-    target_user_id = None
-    if identifier.isdigit():
-        target_user_id = int(identifier)
-    else:
-        try:
-            member = await context.bot.get_chat_member(current_group, identifier)
-            if member and member.user: target_user_id = member.user.id
-        except Exception: pass
-        if not target_user_id:
-            user_record = await db.get_user_by_username(identifier, current_group)
-            if user_record: target_user_id = user_record['user_id']
-        if not target_user_id:
-            await update.message.reply_text(f"❌ No se encontró a @{identifier}."); return
-    await _execute_combo_subscription_flow(context.bot, update.message.reply_text, current_group, target_user_id, plan, custom_price, custom_days, is_renewal=False)
-
-async def handle_reply_renewcombo(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not update.message or not update.message.reply_to_message: return
-    if not update.message.text or not update.message.text.startswith('/renewcombo'): return
-    if not await _require_bot_reply(update, context):
-        return
-    user_id = update.effective_user.id
-    chat_id = update.effective_chat.id
-    text = update.message.reply_to_message.text or update.message.reply_to_message.caption or ""
-    target_user_id, target_group_id, _, _ = extract_user_from_reply(text)
-    if not target_user_id:
-        await update.message.reply_text("❌ No pude encontrar el ID del usuario en el mensaje.", parse_mode="Markdown")
-        return
-    current_group = target_group_id or context.user_data.get('current_group') or (chat_id if update.effective_chat.type in ("group", "supergroup") else None)
-    if not current_group or not can_manage_group(user_id, current_group):
-        await update.message.reply_text("❌ No autorizado para gestionar este grupo")
-        return
-    args = update.message.text.split()
-    if len(args) < 2:
-        await update.message.reply_text("❌ *Uso:* `/renewcombo plan [precio] [días]`", parse_mode="Markdown")
-        return
-    plan = args[1].lower()
-    if plan not in ("semanal", "mensual", "anual"):
-        await update.message.reply_text("❌ Plan inválido. Usa: semanal, mensual, anual"); return
-    custom_price = None; custom_days = None
-    if len(args) >= 3:
-        try:
-            custom_price = float(args[2].replace(",", "."))
-            if custom_price < 0: raise ValueError
-        except ValueError:
-            await update.message.reply_text("❌ Precio inválido"); return
-    if len(args) >= 4:
-        try:
-            custom_days = int(args[3])
-            if custom_days <= 0: raise ValueError
-        except ValueError:
-            await update.message.reply_text("❌ Días inválidos"); return
-    await _execute_combo_subscription_flow(context.bot, update.message.reply_text, current_group, target_user_id, plan, custom_price, custom_days, is_renewal=True)
-
-async def renewcombo_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.message and update.message.reply_to_message:
-        await handle_reply_renewcombo(update, context)
-        return
-    current_group = await require_group(update, context)
-    if not current_group:
-        await update.message.reply_text("❌ Usa /start primero o no estás autorizado")
-        return
-    if len(context.args) < 2:
-        await update.message.reply_text("❌ *Uso:* `/renewcombo @username|ID plan [precio] [días]`", parse_mode="Markdown")
-        return
-    identifier = context.args[0].replace("@", "")
-    plan = context.args[1].lower()
-    if plan not in ("semanal", "mensual", "anual"):
-        await update.message.reply_text("❌ Plan inválido. Usa: semanal, mensual, anual"); return
-    custom_price = None; custom_days = None
-    if len(context.args) >= 3:
-        try:
-            custom_price = float(context.args[2].replace(",", "."))
-            if custom_price < 0: raise ValueError
-        except ValueError:
-            await update.message.reply_text("❌ Precio inválido"); return
-    if len(context.args) >= 4:
-        try:
-            custom_days = int(context.args[3])
-            if custom_days <= 0: raise ValueError
-        except ValueError:
-            await update.message.reply_text("❌ Días inválidos"); return
-    target_user_id = None
-    if identifier.isdigit():
-        target_user_id = int(identifier)
-    else:
-        try:
-            member = await context.bot.get_chat_member(current_group, identifier)
-            if member and member.user: target_user_id = member.user.id
-        except Exception: pass
-        if not target_user_id:
-            user_record = await db.get_user_by_username(identifier, current_group)
-            if user_record: target_user_id = user_record['user_id']
-        if not target_user_id:
-            await update.message.reply_text(f"❌ No se encontró a @{identifier}."); return
-    await _execute_combo_subscription_flow(context.bot, update.message.reply_text, current_group, target_user_id, plan, custom_price, custom_days, is_renewal=True)
-
 # ==================== HANDLER PARA REPLY CON /add ====================
 async def _mark_discount_if_any(target_user_id: int, current_group: int, plan: str, custom_price: float = None):
     """Verifica si el usuario tenía un descuento de ruleta sin usar y lo marca como usado SOLO si el precio pagado coincide con el descuento."""
@@ -3195,7 +3019,7 @@ async def info_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         user = await db.get_user_by_id_full(target_id, group_id_to_query)
         group = get_group_by_id(group_id_to_query)
         group_name = safe_name(group.get('group_name', 'VIP')) if group else 'VIP'
-        g_type = 'vip' if (group and group.get('type') == 'VIP') else 'comunidad'
+        g_type = 'vip' if (group and group.get('type') == 'VIP') else 'free'
         
         # Si NO está en la tabla users, pero queremos saber si tiene ruleta
         if not user:
@@ -3271,7 +3095,7 @@ async def info_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             u = await db.get_user_by_id_full(target_id, gid)
             g_obj = get_group_by_id(gid)
             g_name = safe_name(g_obj.get('group_name', 'VIP')) if g_obj else "Desconocido"
-            g_type_str = "VIP" if g_obj and g_obj.get("type") == "VIP" else "Comunidad" if g_obj and g_obj.get("type") == "COMUNIDAD" else "FREE"
+            g_type_str = "VIP" if (g_obj and g_obj.get("type") == "VIP") else "FREE"
             
             if u:
                 spin_data = await db.get_spin_data(target_id, gid)
@@ -3290,7 +3114,7 @@ async def info_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             gid = spin['group_id']
             g_obj = get_group_by_id(gid)
             g_name = safe_name(g_obj.get('group_name', 'VIP')) if g_obj else "Desconocido"
-            g_type_str = "VIP" if g_obj.get("type") == "VIP" else "Comunidad"
+            g_type_str = "VIP" if (g_obj and g_obj.get("type") == "VIP") else "FREE"
             
             best = spin.get("best_discount", 0)
             used = spin.get("used", False)
@@ -3300,7 +3124,7 @@ async def info_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             msg += f"   • Descuento: {best}% OFF\n\n"
             
     msg += "💡 *Para activar en un grupo específico, usa:*\n"
-    msg += f"`/add {target_id} mensual vip` o `comunidad`"
+    msg += f"`/add {target_id} mensual vip`"
             
     await update.message.reply_text(msg, parse_mode="Markdown")
 
@@ -3717,7 +3541,7 @@ async def restore_backup(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     admin_id = int(row[3])
                 except (ValueError, IndexError):
                     continue
-                if group_type not in ("VIP", "FREE", "COMUNIDAD"):
+                if group_type not in ("VIP", "FREE"):
                     continue
                 existing = get_group_by_id(group_id)
                 if existing:
@@ -3776,8 +3600,8 @@ async def add_group_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         group_type = context.args[1].upper()
         group_name = " ".join(context.args[2:-1]).strip('"')
         admin_id = int(context.args[-1])
-        if group_type not in ["VIP", "FREE", "COMUNIDAD"]:
-            await update.message.reply_text("❌ TIPO debe ser VIP, FREE o COMUNIDAD")
+        if group_type not in ["VIP", "FREE"]:
+            await update.message.reply_text("❌ TIPO debe ser VIP, FREE")
             return
         if group_id in GROUPS:
             await update.message.reply_text(f"⚠️ El grupo {group_id} ya existe. Usa editar para cambiarlo.")
@@ -3793,9 +3617,6 @@ async def view_vip_groups(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def view_free_groups(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await show_groups_by_type(update, context, "FREE", True)
-
-async def view_comunidad_groups(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await show_groups_by_type(update, context, "COMUNIDAD", True)
     
 async def show_groups_by_type(update: Update, context: ContextTypes.DEFAULT_TYPE, group_type: str, select_mode: bool = False):
     query = update.callback_query
@@ -3886,7 +3707,7 @@ async def menu_commands(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "• También puedes RESPONDER al mensaje de registro con `/add plan`\n"
         "• `/configpago group_id` - Configurar datos de pago\n"
         "• `/configfuego group_id @username` - Configurar contacto de Fuego\n"
-        "• `/configlink group_id link` - Configurar link de FREE o Comunidad\n"
+        "• `/configlink group_id link` - Configurar link de FREE\n"
         "• `/configmsg group_id tipo` - Configurar mensajes del flujo\n"
         "• `/broadcast group_id` - Enviar mensaje masivo\n\n"
         "*Usuarios (VIP):*\n• `/pagar` - Ver datos de pago\n\n"
@@ -3954,8 +3775,8 @@ async def trial_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await message.reply_text("❌ Selecciona un grupo con /start")
         return
     group = get_group_by_id(group_id)
-    if not group or group.get("type", "VIP") not in ("VIP", "COMUNIDAD"):
-        await message.reply_text("❌ Solo disponible en grupos VIP o Comunidad")
+    if not group or group.get("type", "VIP") not in ("VIP"):
+        await message.reply_text("❌ Solo disponible en grupos VIP")
         return
 
     now_ec = datetime.now(EC_TZ)
@@ -4183,10 +4004,9 @@ async def _process_new_vip_member(chat_id: int, user_id: int, username: str, fir
     free_group = find_linked_or_admin_group(group, "FREE")
     free_link = free_group.get("settings", {}).get("invite_link") if free_group else None
 
-    comm_group = find_linked_or_admin_group(group, "COMUNIDAD")
-    comm_invite_link = comm_group.get("settings", {}).get("invite_link") if comm_group else None
-
-    allow_access, result_code, end_date = await db.register_user_auto(chat_id, user_id, username, first_name, source)
+    via_ref = await db.has_pending_referral(user_id)
+    allow_access, result_code, end_date = await db.register_user_auto(
+        chat_id, user_id, username, first_name, source, via_referral=via_ref)
     
     if allow_access:
         # === LÓGICA DE REFERIDOS ===
@@ -4264,9 +4084,8 @@ async def _process_new_vip_member(chat_id: int, user_id: int, username: str, fir
             keyboard = []
             if free_link:
                 keyboard.append([InlineKeyboardButton("📢 Únete al canal FREE", url=free_link)])
-            if comm_invite_link:
-                keyboard.append([InlineKeyboardButton("👥 Conoce nuestra Comunidad", url=comm_invite_link)])
             keyboard.append([InlineKeyboardButton("🎰 GIRAR RULETA VIP", callback_data=f"spin_{chat_id}_{user_id}")])
+            keyboard.append([InlineKeyboardButton("⏳ Mi tiempo restante", callback_data=f"clock_{chat_id}_{user_id}")])
             keyboard.append([InlineKeyboardButton("💳 Ver Datos de Pago", callback_data=f"pay_{chat_id}_{user_id}")])
 
             await _safe_send(user_id, welcome_msg, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
@@ -4279,10 +4098,44 @@ async def _process_new_vip_member(chat_id: int, user_id: int, username: str, fir
                 f"📌 *Grupo:* {safe_name(group['group_name'])}\n"
                 f"🌍 *Origen:* {source}\n"
                 f"⏱ *Trial VIP:* {trial_str}\n\n"
-                f"💡 *Para activar pago:* `/add {user_id} mensual`\n"
-                f"🤝 *Combo con Comunidad:* `/addcombo {user_id} mensual`",
+                f"💡 *Para activar pago:* `/add {user_id} mensual`\n",
                 parse_mode="Markdown", disable_notification=True
             )
+        elif result_code == "ref_trial_nuevo":
+            ref_mins_cfg = int((get_group_by_id(chat_id) or {})
+                               .get("settings", {})
+                               .get("ref_trial_minutes", 120))
+            trial_str = fmt_minutes(ref_mins_cfg)
+            expiry_str = fmt_dt(end_date) if end_date else "N/A"
+
+            keyboard = []
+            if free_link:
+                keyboard.append([InlineKeyboardButton("📢 Únete al canal FREE", url=free_link)])
+            keyboard.append([InlineKeyboardButton("🎰 GIRAR RULETA VIP", callback_data=f"spin_{chat_id}_{user_id}")])
+            keyboard.append([InlineKeyboardButton("💳 Ver Datos de Pago", callback_data=f"pay_{chat_id}_{user_id}")])
+            keyboard.append([InlineKeyboardButton("⏳ Mi tiempo restante", callback_data=f"clock_{chat_id}_{user_id}")])
+
+            await _safe_send(
+                user_id,
+                f"🎯 *¡Bienvenido por invitación!*\n\n"
+                f"Vienes recomendado por un amigo, así que tu prueba de *{trial_str}* "
+                f"en *{group['group_name']}* ya está activa.\n\n"
+                f"📅 Expira: *{expiry_str}*\n\n"
+                f"Si te gusta el contenido, gira la ruleta para un descuento antes de "
+                f"que termine tu prueba. Y si invitas a otros con TU enlace, también "
+                f"ganas VIP gratis.",
+                reply_markup=InlineKeyboardMarkup(keyboard),
+                parse_mode="Markdown")
+
+            await _safe_send(
+                group["admin_id"],
+                f"🎯 *Nuevo usuario VIP (por referido)*\n\n"
+                f"👤 [{display}]({chat_link})\n"
+                f"🆔 `{user_id}`\n"
+                f"📌 {safe_name(group['group_name'])}\n"
+                f"🌍 Origen: {source}\n"
+                f"⏱ Trial referido: {trial_str}",
+                parse_mode="Markdown", disable_notification=True)
         elif result_code == "activo":
             pass
         return True
@@ -4385,71 +4238,6 @@ async def _process_new_vip_member(chat_id: int, user_id: int, username: str, fir
             parse_mode="Markdown", disable_notification=True
         )
         return False
-# --- NUEVO HANDLER PARA COMUNIDAD ---
-async def _process_new_comunidad_member(chat_id: int, user_id: int, username: str, first_name: str, group: dict, source: str = "Directo"):
-    group_id = chat_id
-    display = safe_name(first_name or (f"@{username}" if username and not username.startswith('user_') else f"Usuario {user_id}"))
-    chat_link = f"tg://user?id={user_id}"
-
-    allow_access, result_code, end_date = await db.register_user_auto(chat_id, user_id, username, first_name, source)
-
-    if allow_access:
-        if result_code == "trial_nuevo":
-            cfg_t = get_group_plan_config(chat_id, "trial")
-            trial_str = fmt_minutes(cfg_t.get('minutes', 1440))
-            expiry_str = fmt_dt(end_date) if end_date else "N/A"
-            
-            # Cargar mensaje personalizado de la BD
-            custom_messages = await db.get_group_messages(chat_id)
-            welcome_msg = DEFAULT_COMUNIDAD_WELCOME_MESSAGE
-            if custom_messages and custom_messages.get('welcome_message'):
-                welcome_msg = custom_messages['welcome_message']
-                
-            welcome_msg = format_message(welcome_msg, {
-                'trial_duration': trial_str,
-                'expiry_time': expiry_str,
-                'group_name': group['group_name'], 
-                'user_name': first_name or username
-            })
-            keyboard = [[InlineKeyboardButton("💳 Ver Datos de Pago", callback_data=f"pay_{chat_id}_{user_id}")]]
-            await _safe_send(user_id, welcome_msg, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
-            await _safe_send(
-                group["admin_id"],
-                f"🆕 *Nuevo usuario Comunidad*\n\n"
-                f"👤 [{display}]({chat_link})\n"
-                f"🆔 *ID:* `{user_id}`\n"
-                f"📌 *Grupo:* {safe_name(group['group_name'])}\n"
-                f"🌍 *Origen:* {safe_name(source)}\n"
-                f"⏱ *Trial:* {trial_str}\n\n"
-                f"💡 `/add {user_id} mensual comunidad`",
-                parse_mode="Markdown", disable_notification=True
-            )
-        # result_code == "activo" -> reingreso permitido, sin acción
-        return True
-
-    # Trial ya usado o plan vencido, sin pago activo -> SILENCIAR, no expulsar
-    muted = await _mute_user_with_retry(chat_id, user_id)
-    if muted:
-        # Cargar mensaje de silenciado personalizado si existe
-        custom_messages = await db.get_group_messages(chat_id)
-        muted_msg = DEFAULT_COMUNIDAD_MUTED_MESSAGE
-        if custom_messages and custom_messages.get('expired_message'):
-            muted_msg = custom_messages['expired_message']
-            
-        expired_msg = format_message(muted_msg, {'group_name': group['group_name']})
-        await _safe_send(user_id, expired_msg, reply_markup=await get_payment_keyboard(chat_id, user_id), parse_mode="Markdown")
-        motivo = "Plan vencido" if result_code == "expirado" else "Trial ya utilizado"
-        await _safe_send(
-            group["admin_id"],
-            f"🔇 *Silenciado*\n\n"
-            f"👤 [{display}]({chat_link})\n"
-            f"🆔 *ID:* `{user_id}`\n"
-            f"📌 *Grupo:* {safe_name(group['group_name'])}\n"
-            f"🌍 *Origen:* {safe_name(source)}\n"
-            f"⚠️ *Motivo:* {safe_name(motivo)}",
-            parse_mode="Markdown", disable_notification=True
-        )
-    return False
     
 async def _process_new_free_member(chat_id: int, user_id: int, username: str, first_name: str, group: dict, source: str = "Directo"):
     display = safe_name(first_name or (f"@{username}" if username and not username.startswith('user_') else f"Usuario {user_id}"))
@@ -4512,8 +4300,6 @@ async def track_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         if group_type == "VIP": 
             await _process_new_vip_member(chat_id, user_id, username, first_name, group, source)
-        elif group_type == "COMUNIDAD": 
-            await _process_new_comunidad_member(chat_id, user_id, username, first_name, group, source)
         else: 
             await _process_new_free_member(chat_id, user_id, username, first_name, group, source)
     except Exception as e:
@@ -4574,11 +4360,6 @@ async def detect_active_member(update: Update, context: ContextTypes.DEFAULT_TYP
             logger.info(f"🔍 Usuario {user_id} detectado en VIP {chat_id} sin registro previo — procesando como nuevo")
             await _process_new_vip_member(chat_id, user_id, username, first_name, group, source="Detectado al escribir (posible caída del bot)")
         _mark_known_member(cache_key)
-    elif group["type"] == "COMUNIDAD":
-        if not existing:
-            logger.info(f"🔍 Usuario {user_id} detectado en Comunidad {chat_id} sin registro previo — procesando como nuevo")
-            await _process_new_comunidad_member(chat_id, user_id, username, first_name, group, source="Detectado al escribir (posible caída del bot)")
-        _mark_known_member(cache_key)
 # ==================== CONFIGURACIÓN DE PRECIOS Y TRIAL ====================
 async def menu_group_settings(update: Update, context: ContextTypes.DEFAULT_TYPE, group_id: int):
     query = update.callback_query
@@ -4598,6 +4379,8 @@ async def menu_group_settings(update: Update, context: ContextTypes.DEFAULT_TYPE
     free_str = fmt_minutes(cfg_free.get('minutes', 4320))
     ref_goal = group.get("settings", {}).get("referral_goal", 5)
     ref_hours = group.get("settings", {}).get("referral_reward_hours", 5)
+    ref_trial = group.get("settings", {}).get("ref_trial_minutes", 120)
+    spin_val  = group.get("settings", {}).get("spin_validity_hours", 48)
     keyboard = [
         [InlineKeyboardButton(f"⏱ Trial: {trial_str}", callback_data=f"cfg_trial_{group_id}")],
         [InlineKeyboardButton(f"🎁 Gratis (diferidos): {free_str}", callback_data=f"cfg_free_{group_id}")],
@@ -4617,14 +4400,9 @@ async def menu_group_settings(update: Update, context: ContextTypes.DEFAULT_TYPE
         [InlineKeyboardButton("🔔 Configurar Avisos", callback_data=f"cfg_warnings_{group_id}")],
         [InlineKeyboardButton(f"🎯 Meta Referidos: {ref_goal}", callback_data=f"cfg_refgoal_{group_id}")],
         [InlineKeyboardButton(f"⏱ Horas Premio Referidos: {int(ref_hours)}h", callback_data=f"cfg_refhours_{group_id}")],
+        [InlineKeyboardButton(f"🔗 Trial Referido: {fmt_minutes(ref_trial)}", callback_data=f"cfg_reftrial_{group_id}")],
+        [InlineKeyboardButton(f"🎰 Validez Ruleta: {int(spin_val)}h", callback_data=f"cfg_spinval_{group_id}")],
     ]
-    if group.get("type", "VIP") == "VIP":
-        linked_com = group.get("settings", {}).get("linked_comunidad_group_id")
-        if linked_com and get_group_by_id(linked_com):
-            keyboard.append([InlineKeyboardButton("🤝 Configurar Combo VIP+Comunidad", callback_data=f"cfg_combo_{group_id}")])
-        else:
-            keyboard.append([InlineKeyboardButton("🤝 Combo (vincula Comunidad primero)", callback_data=f"cfg_combo_nolink_{group_id}")])
-    keyboard.append(_back_button(f"select_group_{group_id}"))
     
     await query.edit_message_text(
         f"⚙️ *Configuración - {group['group_name']}*\n\n"
@@ -4696,54 +4474,6 @@ async def cfg_duration_request(update: Update, context: ContextTypes.DEFAULT_TYP
         f"Envía el número de días (ej: `7`, `14`, `30`)\n\n*Escribe 'cancelar' para cancelar.*",
         parse_mode="Markdown"
     )
-
-async def menu_combo_settings(update: Update, context: ContextTypes.DEFAULT_TYPE, group_id: int):
-    query = update.callback_query
-    await query.answer()
-    if not can_manage_group(query.from_user.id, group_id):
-        await query.edit_message_text("❌ No autorizado")
-        return
-    group = get_group_by_id(group_id)
-    if not group or group.get("type", "VIP") != "VIP":
-        await query.edit_message_text("❌ Solo disponible en grupos VIP")
-        return
-    comunidad_id = group.get("settings", {}).get("linked_comunidad_group_id")
-    if not comunidad_id or not get_group_by_id(comunidad_id):
-        await query.edit_message_text(
-            "❌ Vincula un grupo Comunidad primero con:\n`/linkcomunidad vip_id comunidad_id`",
-            parse_mode="Markdown"
-        )
-        return
-    settings = group.get("settings", {})
-    lines = ["🤝 *Configuración de Combo VIP + Comunidad*\n"]
-    keyboard = []
-    for plan in ["semanal", "mensual", "anual"]:
-        vip_cfg = get_group_plan_config(group_id, plan)
-        com_cfg = get_group_plan_config(comunidad_id, plan)
-        current = settings.get(f"combo_price_{plan}")
-        suma = vip_cfg['price'] + com_cfg['price']
-        display_price = fmt_price(current) if current is not None else f"{fmt_price(suma)} (suma, sin configurar)"
-        lines.append(f"• {_plan_emoji(plan)} {plan.capitalize()}: *{display_price}*")
-        keyboard.append([InlineKeyboardButton(f"💲 Editar {plan.capitalize()}", callback_data=f"cfg_combo_price_{plan}_{group_id}")])
-    keyboard.append(_back_button(f"cfg_group_{group_id}"))
-    lines.append("\n_El combo aplica la duración configurada de cada plan en cada grupo respectivamente._")
-    await query.edit_message_text("\n".join(lines), reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
-
-async def cfg_combo_price_request(update: Update, context: ContextTypes.DEFAULT_TYPE, group_id: int, plan: str):
-    query = update.callback_query
-    await query.answer()
-    _clear_input_states(context)
-    context.user_data['cfg_field'] = f'combo_price_{plan}'
-    context.user_data['cfg_group_id'] = group_id
-    await query.edit_message_text(
-        f"💲 *Precio Combo - {plan.capitalize()}*\n\nEnvía el nuevo precio del combo (ej: `25`, `25.99`).\n\n"
-        f"*Escribe 'cancelar' para cancelar.*",
-        parse_mode="Markdown"
-    )
-
-async def cfg_combo_nolink_notice(update: Update, context: ContextTypes.DEFAULT_TYPE, group_id: int):
-    query = update.callback_query
-    await query.answer("❌ Vincula un grupo Comunidad primero con /linkcomunidad", show_alert=True)
 
 async def cfg_cart_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, group_id: int):
     query = update.callback_query
@@ -4902,6 +4632,8 @@ async def handle_cfg_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "cart_delay_minutes": f"Carrito Paso 1: *{value} minutos*",
         "cart_step2_delay":   f"Carrito Paso 2: *{value} minutos*",
         "cart_step3_delay":  f"Carrito Paso 3: *{value} minutos*",
+        "ref_trial_minutes":   f"Trial referido: *{fmt_minutes(value)}*",
+        "spin_validity_hours": f"Ruleta válida: *{fmt_minutes(value*60)}*",
     }
     if field.startswith("combo_price_"):
         plan_name = field.replace("combo_price_", "")
@@ -4930,6 +4662,39 @@ async def cfg_refhours_request(update: Update, context: ContextTypes.DEFAULT_TYP
         "*Escribe 'cancelar' para cancelar.*",
         parse_mode="Markdown"
     )
+
+async def cfg_reftrial_request(update, context, group_id):
+    query = update.callback_query
+    await query.answer()                     
+    _clear_input_states(context)               
+    context.user_data['cfg_field'] = 'ref_trial_minutes'   
+    context.user_data['cfg_group_id'] = group_id           
+    actual = get_group_by_id(group_id).get("settings", {}) \
+                 .get("ref_trial_minutes", 120)
+    await query.edit_message_text(
+        f"🔗 *Trial por Referido*\n\n"
+        f"Valor actual: *{fmt_minutes(actual)}*\n\n"
+        f"Envía los minutos del trial de quien entre por link de "
+        f"referido (2 horas = 120).\n\n"
+        f"*Escribe 'cancelar' para cancelar.*",
+        parse_mode="Markdown")
+
+async def cfg_spinval_request(update, context, group_id):
+    query = update.callback_query
+    await query.answer()
+    _clear_input_states(context)
+    context.user_data['cfg_field'] = 'spin_validity_hours'
+    context.user_data['cfg_group_id'] = group_id
+    actual = get_group_by_id(group_id).get("settings", {}) \
+                 .get("spin_validity_hours", 48)
+    await query.edit_message_text(
+        f"🎰 *Validez del descuento de la Ruleta*\n\n"
+        f"Valor actual: *{fmt_minutes(actual*60)}*\n\n"
+        f"Envía las horas que el descuento seguirá usable "
+        f"(48 = 2 días).\n\n"
+        f"*Escribe 'cancelar' para cancelar.*",
+        parse_mode="Markdown")
+        
 async def search_group(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != SUPER_ADMIN_ID and update.effective_user.id not in EXTRA_ADMINS:
         await update.message.reply_text("❌ Solo Super Admin")
@@ -5253,37 +5018,6 @@ async def link_vip_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         parse_mode="Markdown"
     )
 
-# ==================== COMANDO PARA VINCULAR COMUNIDAD ====================
-async def link_comunidad_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id
-    if not context.args or len(context.args) < 2:
-        await update.message.reply_text("❌ *Uso: `/linkcomunidad vip_group_id comunidad_group_id`*", parse_mode="Markdown")
-        return
-    try:
-        vip_id = int(context.args[0])
-        com_id = int(context.args[1])
-    except ValueError:
-        await update.message.reply_text("❌ IDs inválidos.")
-        return
-
-    if not can_manage_group(user_id, vip_id) or not can_manage_group(user_id, com_id):
-        await update.message.reply_text("❌ No autorizado para gestionar estos grupos.")
-        return
-
-    vip_group = get_group_by_id(vip_id)
-    com_group = get_group_by_id(com_id)
-    if not vip_group or vip_group.get("type") != "VIP":
-        await update.message.reply_text("❌ El primer ID debe ser un grupo VIP.")
-        return
-    if not com_group or com_group.get("type") != "COMUNIDAD":
-        await update.message.reply_text("❌ El segundo ID debe ser un grupo COMUNIDAD (usa /addgroup para crearlo con tipo COMUNIDAD).")
-        return
-
-    await update_group_settings(vip_id, {'linked_comunidad_group_id': com_id})
-    await update_group_settings(com_id, {'linked_vip_group_id': vip_id})
-
-    await update.message.reply_text("✅ *Grupo VIP y Comunidad vinculados exitosamente.*", parse_mode="Markdown")
-
 async def check_spin_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     current_group = await require_group(update, context)
     if not current_group:
@@ -5390,12 +5124,14 @@ async def respin_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     deleted = await db._run(_del)
     
     if deleted:
+        group = get_group_by_id(current_group)
+        spin_val = int(group.get("settings", {}).get("spin_validity_hours", 48)) if group else 48
         try:
             await context.bot.send_message(
                 target_id,
                 f"🎁 *¡El admin te ha dado otra oportunidad!*\n\n"
                 f"Puedes girar la ruleta nuevamente. ¡No la desperdicies!\n"
-                f"⏰ *Tu nuevo descuento tendrá validez de 48 horas.*",
+                f"⏰ *Tu nuevo descuento tendrá validez de {int(spin_val)} horas.*",
                 reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🎰 GIRAR RULETA VIP", callback_data=f"spin_{current_group}_{target_id}")]]),
                 parse_mode="Markdown"
             )
@@ -5550,8 +5286,8 @@ async def config_payment_command(update: Update, context: ContextTypes.DEFAULT_T
         await update.message.reply_text("❌ No autorizado para gestionar este grupo")
         return
     group = get_group_by_id(group_id)
-    if not group or group.get("type", "VIP") not in ("VIP", "COMUNIDAD"):
-        await update.message.reply_text("❌ Grupo no encontrado o no es VIP/Comunidad")
+    if not group or group.get("type", "VIP") not in ("VIP"):
+        await update.message.reply_text("❌ Grupo no encontrado o no es VIP")
         return
     _clear_input_states(context)
     context.user_data['config_payment_group_id'] = group_id
@@ -5587,8 +5323,8 @@ async def config_link_command(update: Update, context: ContextTypes.DEFAULT_TYPE
         return
     
     group = get_group_by_id(group_id)
-    if not group or group.get("type") not in ("FREE", "COMUNIDAD"):
-        await update.message.reply_text("❌ Este comando solo funciona en grupos FREE o Comunidad")
+    if not group or group.get("type") not in ("FREE"):
+        await update.message.reply_text("❌ Este comando solo funciona en grupos FREE")
         return
         
     invite_link = " ".join(context.args[1:]).strip()
@@ -5856,6 +5592,8 @@ async def _execute_spin(update: Update, context: ContextTypes.DEFAULT_TYPE, grou
         await query.answer("❌ Grupo no válido", show_alert=True)
         return
 
+    spin_val = int(group.get("settings", {}).get("spin_validity_hours", 48))
+
     async with _SPINNING_LOCK:
         if (user_id, group_id) in _SPINNING:
             await query.answer("⏳ Procesando...", show_alert=True)
@@ -5939,7 +5677,7 @@ async def _execute_spin(update: Update, context: ContextTypes.DEFAULT_TYPE, grou
         # ──────────────────────────────────────────────
         discounts = [10]*50 + [15]*30 + [20]*15 + [25]*3 + [30]*1 + [50]*1
         discount = random.choice(discounts)
-        _fire_and_forget(db.record_spin(user_id, group_id, discount, validity_hours=48), "record_spin")
+        _fire_and_forget(db.record_spin(user_id, group_id, discount, validity_hours=spin_val), "record_spin")
 
         # Animación de giro
         for msg in ["🎰 Girando...", "🎰 Girando... 🎲", "🎰 Girando... 🎲 🎲"]:
@@ -5955,7 +5693,7 @@ async def _execute_spin(update: Update, context: ContextTypes.DEFAULT_TYPE, grou
             f"@{safe_name(query.from_user.username or query.from_user.first_name)} giró la ruleta...\n\n"
             f"🎉 *¡FELICIDADES!*\n\n🏆 *Descuento: {discount}% OFF*\n\n"
             f"💰 *Precios con tu descuento:*\n" + price_lines + "\n\n"
-            f"⏳ *Descuento válido por 48 horas* — úsalo pronto\n"
+            f"⏳ *Descuento válido por {int(spin_val)} horas* — úsalo pronto\n"
             f"📤 Envía el comprobante + captura de este mensaje a:\n"
             f"@{payment_contact}\n\n"
             f"_Solo puedes usar la ruleta 1 vez. ¡No lo pierdas!_",
@@ -5980,6 +5718,47 @@ async def _execute_spin(update: Update, context: ContextTypes.DEFAULT_TYPE, grou
     finally:
         async with _SPINNING_LOCK:
             _SPINNING.discard((user_id, group_id))
+
+async def clock_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    parts = query.data.split("_")
+    try:
+        group_id = int(parts[1])
+        user_id = int(parts[2])
+    except (IndexError, ValueError):
+        await query.answer("❌ Datos del botón inválidos", show_alert=True)
+        return
+    if query.from_user.id != user_id:
+        await query.answer("❌ Este botón no es para ti", show_alert=True)
+        return
+    await query.answer("⏳ Consultando tu tiempo...")
+    group = get_group_by_id(group_id)
+    if not group:
+        await query.edit_message_text("❌ Grupo no encontrado")
+        return
+    user = await db.get_user_by_id(user_id, group_id)
+    remaining = None
+    if user and user.get("status") == "active":
+        end = normalize_dt(user.get("end_date"))    
+        if end:
+            remaining = end - now_utc()             
+    if remaining and remaining.total_seconds() > 0:
+        total = int(remaining.total_seconds() // 60) 
+        h, m = divmod(total, 60)
+        tiempo = f"{h}h {m:02d}m" if h else f"{m} minutos"
+        text = (f"⏳ *Tu tiempo restante en {safe_name(group['group_name'])}*\n\n"
+                f"Te quedan *{tiempo}*.\n\n"
+                f"📅 Expira: *{fmt_dt(user['end_date'])}*\n\n"
+                f"_Si no quieres perder el acceso, los planes están a un botón._")
+    else:
+        text = (f"⏰ *Tu acceso a {safe_name(group['group_name'])} no está activo*\n\n"
+                f"Puedes recuperarlo ahora mismo 👇")
+    try:
+        await query.edit_message_text(text,
+            reply_markup=await get_payment_keyboard(group_id, user_id),
+            parse_mode="Markdown")
+    except BadRequest:
+        pass  # mensaje idéntico (usuario tocando repetido): se ignora
 
 async def spin_used_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
@@ -6082,7 +5861,7 @@ async def send_trial_warnings():
     logger.info("⏰ Enviando avisos de expiración de trial...")
     
     semaphore = asyncio.Semaphore(25)
-    groups_snapshot = [g for g in get_all_groups_snapshot() if g.get("type", "VIP") in ("VIP", "COMUNIDAD")]
+    groups_snapshot = [g for g in get_all_groups_snapshot() if g.get("type", "VIP") in ("VIP")]
     
     if not groups_snapshot:
         return
@@ -6916,7 +6695,7 @@ async def process_no_spin_reminders():
 async def check_expired_subscriptions():
     if not bot_app: return
     logger.info("🔍 Verificando suscripciones y trials expirados...")
-    groups_to_check = [g for g in get_all_groups_snapshot() if g.get("type", "VIP") in ("VIP", "COMUNIDAD")]
+    groups_to_check = [g for g in get_all_groups_snapshot() if g.get("type", "VIP") in ("VIP")]
 
     sem = asyncio.Semaphore(5)
 
@@ -6950,11 +6729,7 @@ async def check_expired_subscriptions():
                     ok = await _kick_user_with_retry(group_id, user_id)
                     action_text = "expulsado del VIP" if ok else "⚠️ no se pudo expulsar del VIP"
                     emoji = "🚫"
-                else:  # COMUNIDAD
-                    ok = await _mute_user_with_retry(group_id, user_id)
-                    action_text = "silenciado en Comunidad" if ok else "⚠️ no se pudo silenciar en Comunidad"
-                    emoji = "🔇"
-
+                
                 await _safe_send(
                     group["admin_id"],
                     f"{emoji} *Suscripción/Trial Expirado*\n\n"
@@ -7016,8 +6791,6 @@ CALLBACK_EXACT = {
     "view_vip_groups": lambda u, c, d: view_vip_groups(u, c),
     "free_groups": lambda u, c, d: view_free_groups(u, c),
     "view_free_groups": lambda u, c, d: view_free_groups(u, c),
-    "comunidad_groups": lambda u, c, d: view_comunidad_groups(u, c),
-    "view_comunidad_groups": lambda u, c, d: view_comunidad_groups(u, c),
     "total_earnings": lambda u, c, d: total_earnings(u, c),
     "all_groups": lambda u, c, d: list_groups(u, c),
     "groups": lambda u, c, d: list_groups(u, c),
@@ -7046,13 +6819,6 @@ CALLBACK_PREFIXES = [
         lambda suffix: multi_set_type(u, c, int(suffix.rsplit("_", 1)[0]), suffix.rsplit("_", 1)[1])
     )(d.replace("multi_set_type_", ""))),
     ("edit_multiple_", lambda u, c, d: edit_group_multiple(u, c, int(d.replace("edit_multiple_", "")))),
-    ("cfg_combo_price_", lambda u, c, d: cfg_combo_price_request(
-        u, c,
-        int(d.rsplit("_", 1)[1]),
-        d.replace("cfg_combo_price_", "").rsplit("_", 1)[0]
-    )),
-    ("cfg_combo_nolink_", lambda u, c, d: cfg_combo_nolink_notice(u, c, int(d.replace("cfg_combo_nolink_", "")))),
-    ("cfg_combo_", lambda u, c, d: menu_combo_settings(u, c, int(d.replace("cfg_combo_", "")))),
     ("cfg_group_", lambda u, c, d: menu_group_settings(u, c, int(d.replace("cfg_group_", "")))),
     ("cfg_trial_", lambda u, c, d: cfg_trial_request(u, c, int(d.replace("cfg_trial_", "")))),
     ("cfg_free_", lambda u, c, d: cfg_free_request(u, c, int(d.replace("cfg_free_", "")))),
@@ -7073,6 +6839,7 @@ CALLBACK_PREFIXES = [
     ("warn_test_", lambda u, c, d: test_warning(u, c, int(d.replace("warn_test_", "")))),
     ("pay_", _handle_pay_callback),
     ("spin_used_", lambda u, c, d: spin_used_callback(u, c)),
+    ("clock_", lambda u, c, d: clock_callback(u, c)),
     ("spin_", lambda u, c, d: spin_discount(u, c)),
     ("bc|", lambda u, c, d: broadcast_callback_handler(u, c)),
     ("channel_SELECT_", lambda u, c, d: show_channel_menu_callback(u, c, int(d.replace("channel_SELECT_", "")))),
@@ -7086,7 +6853,10 @@ CALLBACK_PREFIXES = [
     ("list_active", lambda u, c, d: list_active_users(u, c, d)),
     ("cfg_refgoal_", lambda u, c, d: cfg_refgoal_request(u, c, int(d.replace("cfg_refgoal_", "")))),
     ("cfg_refhours_", lambda u, c, d: cfg_refhours_request(u, c, int(d.replace("cfg_refhours_", "")))),
+    ("cfg_reftrial_", lambda u, c, d: cfg_reftrial_request(u, c, int(d.replace("cfg_reftrial_", "")))),
+    ("cfg_spinval_",  lambda u, c, d: cfg_spinval_request(u, c, int(d.replace("cfg_spinval_", "")))),
     ("ref_link_", lambda u, c, d: ref_link_callback(u, c, int(d.replace("ref_link_", "")))),
+    ("mtr_", lambda u, c, d: metrics_panel(u, c)),
 ]
 async def show_channel_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE, vip_group_id: int):
     query = update.callback_query
@@ -7212,6 +6982,220 @@ async def fix_affected_users_command(update: Update, context: ContextTypes.DEFAU
         f"🎰 Ruletas marcadas como usadas: {fixed_spins}",
         parse_mode="Markdown"
     )
+
+# ==================== ADD-3: PANEL DE MÉTRICAS PARA TU EXCEL ====================
+def _n(x):
+    """Entero limpio (la BD puede devolver Decimal o None)."""
+    try:
+        return int(x or 0)
+    except Exception:
+        return 0
+
+def _d(x, nd=2):
+    """Decimal limpio, redondeado."""
+    try:
+        return round(float(x or 0), nd)
+    except Exception:
+        return 0.0
+
+def _metrics_keyboard(group_id: int):
+    """Teclado fijo del panel. Cada botón viaja como mtr_<grupo>_<vista>."""
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("📅 Hoy",    callback_data=f"mtr_{group_id}_dia"),
+            InlineKeyboardButton("🗓 7 días", callback_data=f"mtr_{group_id}_sem"),
+            InlineKeyboardButton("📆 30 días", callback_data=f"mtr_{group_id}_mes"),
+        ],
+        [
+            InlineKeyboardButton("👥 Trials",    callback_data=f"mtr_{group_id}_trials"),
+            InlineKeyboardButton("🎰 Ruleta",   callback_data=f"mtr_{group_id}_ruleta"),
+            InlineKeyboardButton("🌍 Orígenes", callback_data=f"mtr_{group_id}_orig"),
+        ],
+        [InlineKeyboardButton("📋 Fila para el Excel", callback_data=f"mtr_{group_id}_fila")],
+    ])
+
+def _metrics_text(group: dict, m: dict, periodo: str) -> str:
+    """Vista principal: todos los números en una sola pantalla."""
+    ref_total = _n(m.get('ref_total'))
+    ref_pagaron = _n(m.get('ref_pagaron'))
+    pct_ref = (ref_pagaron / ref_total * 100) if ref_total else 0
+    return (
+        f"📊 *Métricas {periodo} — {safe_name(group['group_name'])}*\n"
+        f"_(hora Ecuador: {datetime.now(EC_TZ).strftime('%d/%m %H:%M')})_\n\n"
+        f"👥 *Free:* {_n(m['free_entradas'])} entradas "
+        f"({_n(m['free_directas'])} directas / {_n(m['free_por_link'])} por link)\n"
+        f"📢 *Miembros free:* {_n(m['free_miembros'])}\n"
+        f"🎁 *Trials activados:* {_n(m['trials_activados'])}\n"
+        f"⌛ *Trials expirados:* {_n(m['trials_expirados'])}\n"
+        f"🎯 *Entradas por referido:* {_n(m['ref_entradas'])}\n"
+        f"💰 *Conversión de referidos:* {ref_pagaron} de {ref_total} pagaron ({pct_ref:.0f}%)\n"
+        f"⏳ *Horas gratis activadas:* {_d(m['horas_gratis'], 1)}\n"
+        f"🔄 *Reintentos de acceso:* {_n(m['reintentos'])}\n"
+        f"🎰 *Giros de ruleta:* {_n(m['spins'])}\n"
+        f"💳 *Compras nuevas:* {_n(m['compras_nuevas'])} · "
+        f"Renovaciones: {_n(m['aportes']) - _n(m['compras_nuevas'])}\n"
+        f"🏆 *Días VIP otorgados:* {_d(m['dias_vip'], 1)}\n"
+        f"📨 *DMs:* {_n(m['dm_broadcast'])} broadcasts + {_n(m['dm_avisos'])} avisos\n"
+        f"💰 *Ingresos:* ${_d(m['ingresos'])}\n"
+        f"👑 *Activos VIP ahora:* {_n(m['vip_activos'])}"
+    )
+
+def _metrics_fila_text(m: dict) -> str:
+    """Los valores en el ORDEN EXACTO de las columnas D a T del Excel,
+    separados por tabulador: copias la línea del recuadro, pegas en la
+    celda D de la fila de hoy, y cada valor cae en su columna."""
+    valores = [
+        _n(m['dm_broadcast']) + _n(m['dm_avisos']),            # D  DMs enviados
+        _n(m['free_por_link']),                                # E  Entradas free por DM
+        _n(m['free_directas']),                                # F  Entradas free directas
+        _n(m['ref_entradas']),                                 # G  Entradas por referido
+        _n(m['free_entradas']),                                # H  Entradas free totales
+        _n(m['free_miembros']),                                # I  Miembros free fin de día
+        _d(m['horas_gratis'], 1),                              # J  Horas gratis activadas
+        _n(m['reintentos']),                                   # K  Reintentos de acceso
+        _n(m['spins']),                                        # L  Vouchers descuento
+        _n(m['compras_nuevas']),                               # M  Compras nuevas
+        _n(m['aportes']) - _n(m['compras_nuevas']),            # N  Renovaciones
+        _n(m['ref_entradas']),                                 # O  Referidos activados (= G)
+        _d(m['dias_vip'], 1),                                  # P  Días VIP otorgados
+        _n(m['aportes']),                                      # Q  Aportes recibidos
+        _n(m['aportes']),                                      # R  Aportes aprobados (= Q)
+        _n(m['vip_activos']),                                  # S  Activos VIP fin de día
+        _d(m['ingresos']),                                     # T  Ingresos USD
+    ]
+    linea = "\t".join(str(v) for v in valores)
+    leyenda = " · ".join(f"{c}={v}" for c, v in zip("DEFGHIJKLMNOPQRST", valores))
+    return (f"📋 *Fila de HOY para tu Excel*\n\n"
+            f"Copia la línea del recuadro y pégala en la celda *D* de la fila de hoy:\n\n"
+            f"```\n{linea}\n```\n\n"
+            f"_Control: {leyenda}_")
+
+async def metrics_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/metricas: abre el panel (elige grupo VIP si tienes varios)."""
+    if not update.message:
+        return
+    admin_id = update.effective_user.id
+    if admin_id in [SUPER_ADMIN_ID] + EXTRA_ADMINS:
+        vip_groups = [g for g in GROUPS.values() if g.get("type", "VIP") == "VIP"]
+    else:
+        vip_groups = [g for g in GROUPS.values()
+                      if g.get("type", "VIP") == "VIP"
+                      and can_manage_group(admin_id, g["group_id"])]
+    if not vip_groups:
+        await update.message.reply_text("❌ No administras ningún grupo VIP.")
+        return
+    if len(vip_groups) == 1:
+        group = vip_groups[0]
+        free_g = find_linked_or_admin_group(group, "FREE")
+        m = await db.get_daily_metrics(group["group_id"],
+                                       free_g["group_id"] if free_g else None)
+        await update.message.reply_text(
+            _metrics_text(group, m, "de HOY"),
+            reply_markup=_metrics_keyboard(group["group_id"]),
+            parse_mode="Markdown")
+        return
+    # Más de un VIP: botones para elegir
+    filas = [[InlineKeyboardButton(f"👑 {g['group_name']}",
+              callback_data=f"mtr_{g['group_id']}_dia")] for g in vip_groups]
+    await update.message.reply_text("📊 *Elige el grupo VIP:*",
+        reply_markup=InlineKeyboardMarkup(filas), parse_mode="Markdown")
+
+async def metrics_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Manejador de TODOS los botones del panel (mtr_<grupo>_<vista>)."""
+    query = update.callback_query
+    parts = query.data.split("_")            # ["mtr", "-1001234", "dia"]
+    try:
+        group_id = int(parts[1])
+        view = parts[2]
+    except (IndexError, ValueError):
+        await query.answer("❌ Botón inválido", show_alert=True)
+        return
+    if not can_manage_group(query.from_user.id, group_id):
+        await query.answer("❌ No autorizado", show_alert=True)
+        return
+    group = get_group_by_id(group_id)
+    if not group:
+        await query.edit_message_text("❌ Grupo no encontrado")
+        return
+    await query.answer("📊 Calculando...")
+    free_g = find_linked_or_admin_group(group, "FREE")
+    free_gid = free_g["group_id"] if free_g else None
+
+    days_back = {"dia": 0, "sem": 7, "mes": 30}.get(view, 0)
+    m = await db.get_daily_metrics(group_id, free_gid, days_back)
+
+    if view == "fila":
+        text = _metrics_fila_text(m)
+    elif view == "trials":
+        ref_mins_txt = fmt_minutes(int(group.get("settings", {}).get("ref_trial_minutes", 120)))
+        ref_total = _n(m.get('ref_total'))
+        ref_pagaron = _n(m.get('ref_pagaron'))
+        pct_ref = (ref_pagaron / ref_total * 100) if ref_total else 0
+        text = (f"👥 *Trials — {safe_name(group['group_name'])}*\n\n"
+                f"🎁 Activados en el periodo: *{_n(m['trials_activados'])}*\n"
+                f"⌛ Expirados en el periodo: *{_n(m['trials_expirados'])}*\n"
+                f"🎯 Entradas por referido ({ref_mins_txt}): *{_n(m['ref_entradas'])}*\n"
+                f"💰 Conversión: *{ref_pagaron} de {ref_total}* pagaron ({pct_ref:.0f}%)\n"
+                f"⏳ Horas gratis entregadas: *{_d(m['horas_gratis'], 1)}*\n\n"
+                f"_El detalle usuario por usuario sigue en_ 📊 *Estadísticas* "
+                f"_de tu panel admin._")
+    elif view == "ruleta":
+        text = (f"🎰 *Ruleta — {safe_name(group['group_name'])}*\n\n"
+                f"Giros en el periodo: *{_n(m['spins'])}*\n"
+                f"Descuentos vigentes sin usar: *{_n(m['spins_activos'])}*\n"
+                f"Expirados sin usar: *{_n(m['spins_expirados'])}*\n"
+                f"Usados (compraron): *{_n(m['spins_usados'])}*")
+    elif view == "orig":
+        lineas = []
+        for row in (m.get("origenes_free") or []):
+            lineas.append(f"FREE · {row['source']}: {row['n']}")
+        for row in (m.get("origenes_vip") or []):
+            lineas.append(f"VIP · {row['source']}: {row['n']}")
+        cuerpo = "\n".join(lineas) if lineas else "Sin datos de origen en 7 días."
+        text = (f"🌍 *Orígenes de entrada (últimos 7 días)*\n\n{cuerpo}\n\n"
+                f"_Sirve para saber qué link del community bot está trabajando._")
+    else:
+        periodo = {"dia": "de HOY", "sem": "de 7 DÍAS", "mes": "de 30 DÍAS"}.get(view, "de HOY")
+        text = _metrics_text(group, m, periodo)
+
+    try:
+        await query.edit_message_text(text,
+            reply_markup=_metrics_keyboard(group_id), parse_mode="Markdown")
+    except BadRequest:
+        pass  # tap repetido en la misma vista: mismo texto, se ignora
+
+async def send_nightly_excel_row():
+    """Job de las 22:00 (hora Ecuador): envía a cada admin VIP la fila de hoy para su Excel."""
+    if not bot_app:
+        return
+    enviados = 0
+    for group in get_all_groups_snapshot():
+        if group.get("type", "VIP") != "VIP":
+            continue
+        try:
+            free_g = find_linked_or_admin_group(group, "FREE")
+            m = await db.get_daily_metrics(
+                group["group_id"], free_g["group_id"] if free_g else None)
+            await _safe_send(
+                group["admin_id"],
+                _metrics_fila_text(m),
+                parse_mode="Markdown"
+            )
+            enviados += 1
+        except Exception as e:
+            logger.warning(f"❌ Fila nocturna falló en grupo {group['group_id']}: {e}")
+    logger.info(f"🌙 Fila nocturna del Excel enviada a {enviados} grupo(s)")
+
+async def filaexcel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/filaexcel: envía AHORA la fila de hoy para tu Excel (prueba del job nocturno)."""
+    current_group = await require_group(update, context)
+    if not current_group:
+        await update.message.reply_text("❌ No autorizado o no has seleccionado grupo con /start")
+        return
+    group = get_group_by_id(current_group)
+    free_g = find_linked_or_admin_group(group, "FREE") if group else None
+    m = await db.get_daily_metrics(current_group, free_g["group_id"] if free_g else None)
+    await update.message.reply_text(_metrics_fila_text(m), parse_mode="Markdown")
 # ==================== MAIN ====================
 async def main():
     global bot_app
@@ -7241,20 +7225,19 @@ async def main():
     bot_app.add_handler(CommandHandler("broadcast", broadcast_command))
     bot_app.add_handler(CommandHandler("fixtrial", fix_trial_command))
     bot_app.add_handler(CommandHandler("linkvip", link_vip_command))
-    bot_app.add_handler(CommandHandler("linkcomunidad", link_comunidad_command)) 
     bot_app.add_handler(CommandHandler("checkspin", check_spin_command))
     bot_app.add_handler(CommandHandler("configlink", config_link_command))
     bot_app.add_handler(CommandHandler("configmsg", config_messages_command))
     bot_app.add_handler(CommandHandler("configfuego", config_fuego_command))
     bot_app.add_handler(CommandHandler("info", info_command))
     bot_app.add_handler(CommandHandler("configcart", config_cart_command))
-    bot_app.add_handler(CommandHandler("addcombo", addcombo_command))
-    bot_app.add_handler(CommandHandler("renewcombo", renewcombo_command))
     bot_app.add_handler(CommandHandler("dbhealth", db_health_command))
     bot_app.add_handler(CommandHandler("respin", respin_command))
     bot_app.add_handler(CommandHandler("fixusers", fix_affected_users_command))
     bot_app.add_handler(CommandHandler("spinreport", spin_report_command))
     bot_app.add_handler(CommandHandler("ruleta", ruleta_command))
+    bot_app.add_handler(CommandHandler("metricas", metrics_command))
+    bot_app.add_handler(CommandHandler("filaexcel", filaexcel_command)
     bot_app.add_error_handler(_global_error_handler)
     # Callbacks
     bot_app.add_handler(CallbackQueryHandler(handle_callback))
@@ -7278,13 +7261,14 @@ async def main():
     ))
 
     # Scheduler
-    scheduler.add_job(check_expired_subscriptions, 'interval', minutes=5, id='check_expired', replace_existing=True)
+    scheduler.add_job(check_expired_subscriptions, 'interval', minutes=1, id='check_expired', replace_existing=True)
     scheduler.add_job(auto_backup, 'interval', hours=24, id='auto_backup', replace_existing=True)
     scheduler.add_job(send_trial_warnings, 'interval', minutes=1, id='trial_warnings', replace_existing=True)
     scheduler.add_job(_cleanup_payment_cooldown, 'interval', hours=1, id='cleanup_payment', replace_existing=True)
     scheduler.add_job(process_abandoned_carts, 'interval', minutes=5, id='check_carts', replace_existing=True)
     scheduler.add_job(process_discount_expiration_reminders, 'interval', minutes=15, id='discount_reminders', replace_existing=True)
     scheduler.add_job(process_no_spin_reminders, 'interval', minutes=10, id='no_spin_reminders', replace_existing=True)
+    scheduler.add_job(send_nightly_excel_row, 'cron', hour=22, minute=00, timezone="America/Guayaquil", id='nightly_excel_row', replace_existing=True)
     scheduler.start()
 
     logger.info("🤖 Bot iniciado")
