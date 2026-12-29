@@ -7237,7 +7237,7 @@ async def main():
     bot_app.add_handler(CommandHandler("spinreport", spin_report_command))
     bot_app.add_handler(CommandHandler("ruleta", ruleta_command))
     bot_app.add_handler(CommandHandler("metricas", metrics_command))
-    bot_app.add_handler(CommandHandler("filaexcel", filaexcel_command)
+    bot_app.add_handler(CommandHandler("filaexcel", filaexcel_command))
     bot_app.add_error_handler(_global_error_handler)
     # Callbacks
     bot_app.add_handler(CallbackQueryHandler(handle_callback))
